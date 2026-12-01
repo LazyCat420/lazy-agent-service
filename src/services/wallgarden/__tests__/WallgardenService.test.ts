@@ -281,13 +281,26 @@ describe("aggregateChannelVerdict", () => {
     expect(aggregateChannelVerdict(titles, rows, "MIXED").verdict).toBe("ABSTAIN");
   });
 
-  it("KEEPs an OTHER-heavy channel instead of treating OTHER as unsure", () => {
+  it("ABSTAINs when OTHER dominates even with low gossip", () => {
     const titles = ["How streaming royalties work", "Why labels buy catalogs", "Vinyl pressing economics", "Tour pricing"];
     const rows = titles.map((_, i) => ({ i: i + 1, promise: "D", release_form: false, claim: "", label: "OTHER" }));
     const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "OTHER");
-    expect(verdict).toBe("KEEP");
+    expect(verdict).toBe("ABSTAIN");
     expect(evidence.unsure).toBe(0);
     expect(evidence.other).toBe(4);
+  });
+
+  it("ABSTAINs on six OTHER titles plus two gossip titles", () => {
+    const titles = ["How streaming royalties work", "Why labels buy catalogs", "Vinyl pressing economics",
+      "Tour pricing", "Chart rules explained", "Distribution deals", ...gossipTitles(2)];
+    const rows = [
+      ...titles.slice(0, 6).map((_, i) => ({ i: i + 1, promise: "D", release_form: false, claim: "", label: "OTHER" })),
+      ...gossipRows(2),
+    ];
+    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "OTHER");
+    expect(verdict).toBe("ABSTAIN");
+    expect(evidence.gossip).toBe(2);
+    expect(evidence.other).toBe(6);
   });
 
   it("ABSTAINs on an empty sample", () => {

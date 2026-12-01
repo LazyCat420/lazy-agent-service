@@ -1796,7 +1796,6 @@ Classify each video as ON_TOPIC, ADJACENT, NOVELTY, or OFF_TOPIC.`;
 // re-validated here: a gossip label only stands when the model quoted real
 // words from the title, so an invented claim can never promote a channel.
 
-export interface ChannelTitleInput { title: string; }
 export interface ChannelClassifyInput {
   name: string;
   titles: string[];
@@ -1974,10 +1973,20 @@ export function aggregateChannelVerdict(
       `unsure ${unsure}/${n} (${Math.round(unsureShare * 100)}%) above 50%`;
     return { verdict: "ABSTAIN", evidence };
   }
+  // KEEP needs affirmative safe evidence (music or music-media), not merely a
+  // low gossip share: an OTHER-heavy channel is uninformative, not safe.
+  const safeShare = n > 0 ? (music + media) / n : 0;
+  if (gossipShare <= 0.25 && safeShare >= 0.5) {
+    evidence.why =
+      `gossip ${gossip}/${n} (${Math.round(gossipShare * 100)}%) at or below 25%, ` +
+      `safe ${music + media}/${n} (${Math.round(safeShare * 100)}%)`;
+    return { verdict: "KEEP", evidence };
+  }
   if (gossipShare <= 0.25) {
     evidence.why =
-      `gossip ${gossip}/${n} (${Math.round(gossipShare * 100)}%) at or below 25%`;
-    return { verdict: "KEEP", evidence };
+      `gossip ${gossip}/${n} (${Math.round(gossipShare * 100)}%) low but safe ` +
+      `evidence ${music + media}/${n} below 50%`;
+    return { verdict: "ABSTAIN", evidence };
   }
   evidence.why =
     `gossip ${gossip}/${n} (${Math.round(gossipShare * 100)}%), ` +
@@ -2039,6 +2048,32 @@ function parseChannelClassifyText(text: unknown): unknown {
 function channelRowsFromParsed(parsed: unknown): unknown[] | null {
   if (!parsed || typeof parsed !== "object" || !("titles" in parsed)) return null;
   return Array.isArray(parsed.titles) ? parsed.titles : null;
+}
+
+/** True when rows carry exactly one integer index per title (1..n, no dupes). */
+function rowsFormPermutation(rows: unknown[], n: number): boolean {
+  if (!Array.isArray(rows) || rows.length !== n) return false;
+  const seen = new Set<number>();
+  for (const row of rows) {
+    if (!row || typeof row !== "object" || !("i" in row)) return false;
+    const i = row.i;
+    if (typeof i !== "number" || !Number.isInteger(i) || i < 1 || i > n || seen.has(i)) {
+      return false;
+    }
+    seen.add(i);
+  }
+  return seen.size === n;
+}
+
+/** Reorder rows by their declared `i` so titles and rows always line up. */
+function orderRowsByIndex(rows: unknown[], n: number): unknown[] {
+  const byIndex = new Map<number, unknown>();
+  for (const row of rows) {
+    if (row && typeof row === "object" && "i" in row && typeof row.i === "number") {
+      byIndex.set(row.i, row);
+    }
+  }
+  return Array.from({ length: n }, (_, idx) => byIndex.get(idx + 1));
 }
 
 /** Channel-level label from the reply, clamped to the contract's union. */
@@ -2126,7 +2161,7 @@ export async function classifyChannels(
     }
 
     const rows = chatFailed ? null : channelRowsFromParsed(parsed);
-    if (!rows || rows.length !== titles.length) {
+    if (!rows || !rowsFormPermutation(rows, titles.length)) {
       failed = true;
       classifications.push({
         name,
@@ -2147,9 +2182,10 @@ export async function classifyChannels(
       continue;
     }
 
-    const titleVerdicts = titles.map((title, i) => toChannelTitleVerdict(i + 1, title, rows[i]));
+    const orderedRows = orderRowsByIndex(rows, titles.length);
+    const titleVerdicts = titles.map((title, i) => toChannelTitleVerdict(i + 1, title, orderedRows[i]));
     const label = channelLabelFromParsed(parsed);
-    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, label);
+    const { verdict, evidence } = aggregateChannelVerdict(titles, orderedRows, label);
     classifications.push({ name, label, verdict, titles: titleVerdicts, evidence });
   }
 
