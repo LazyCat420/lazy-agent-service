@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import type * as WallgardenServiceModule from "../../services/wallgarden/WallgardenService.ts";
 import router from "../WallgardenRoutes.ts";
 import { classifyChannels } from "../../services/wallgarden/WallgardenService.ts";
-import { JetsonGateRejectedError } from "../../services/wallgarden/JetsonGate.ts";
+import { JetsonGateRejectedError, WALLGARDEN_PRIORITY } from "../../services/wallgarden/JetsonGate.ts";
 
 vi.mock("../../logger.ts", () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -99,7 +99,7 @@ describe("POST /wallgarden/classify-channels", () => {
   });
 
   it("trims names and titles and forwards bounded inputs", async () => {
-    classifyMock.mockResolvedValue({ classifications: [], failed: false });
+    classifyMock.mockResolvedValue({ classifications: [], failed: false, model: "nemotron", provider: "vllm" });
     const { res } = await invoke({
       channels: [channel({ name: "  Chan  ", titles: ["  title  "], subs: 100, verified: true })],
       model: "nemotron",
@@ -114,7 +114,7 @@ describe("POST /wallgarden/classify-channels", () => {
   });
 
   it("maps a gate rejection to 503", async () => {
-    classifyMock.mockRejectedValue(new JetsonGateRejectedError("BACKGROUND", 1000));
+    classifyMock.mockRejectedValue(new JetsonGateRejectedError(WALLGARDEN_PRIORITY.BACKGROUND, 1000));
     const { res } = await invoke({ channels: [channel()] });
     expect(res.statusCode).toBe(503);
     expect(String((res.body as { error: string }).error)).toContain("Jetson busy");

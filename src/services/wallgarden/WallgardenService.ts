@@ -1912,7 +1912,8 @@ export function validateChannelTitle(title: string, row: unknown): ChannelLabel 
 /**
  * Aggregate validated per-title rows into a channel verdict. DROP needs enough
  * titles AND a gossip-heavy, music-light, gossip-commentary channel; KEEP needs
- * gossip at or below a quarter; everything else abstains.
+ * gossip <= 25%, unsure <= 50%, and affirmative safe evidence
+ * `(music + media) / n >= 0.5`; everything else abstains.
  */
 export function aggregateChannelVerdict(
   titles: string[],

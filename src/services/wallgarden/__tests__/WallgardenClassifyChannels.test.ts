@@ -19,7 +19,7 @@ vi.mock("../JetsonGate.js", async (importOriginal) => {
 });
 
 import { classifyChannels } from "../WallgardenService.js";
-import { JetsonGateRejectedError } from "../JetsonGate.js";
+import { JetsonGateRejectedError, WALLGARDEN_PRIORITY } from "../JetsonGate.js";
 
 const modelReply = (rows: Array<Record<string, unknown>>, label = "MIXED") =>
   JSON.stringify({ titles: rows, channel: { publishes: "test", label } });
@@ -87,7 +87,7 @@ describe("classifyChannels", () => {
   });
 
   it("propagates a gate rejection", async () => {
-    handleConversation.mockRejectedValue(new JetsonGateRejectedError("BACKGROUND", 1000));
+    handleConversation.mockRejectedValue(new JetsonGateRejectedError(WALLGARDEN_PRIORITY.BACKGROUND, 1000));
     await expect(classifyChannels({
       channels: [{ name: "Chan", titles: ["Artist arrested in Dubai"] }],
     })).rejects.toBeInstanceOf(JetsonGateRejectedError);

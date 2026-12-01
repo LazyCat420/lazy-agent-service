@@ -329,6 +329,59 @@ router.post("/similar", async (req: Request, res: Response) => {
   }
 });
 
+type ParsedChannelBody =
+  | { ok: true; channels: ChannelClassifyInput[]; model?: string; provider?: string }
+  | { ok: false; error: string };
+
+/** Validate one untrusted channel; a string means a 400 with that message. */
+function parseChannelInput(channel: unknown): ChannelClassifyInput | string {
+  if (!channel || typeof channel !== "object") return "each channel needs a name and titles";
+  const name = "name" in channel && typeof channel.name === "string" ? channel.name.trim() : "";
+  if (!name) return "each channel needs a non-empty name";
+  if (name.length > 200) return `channel "${name.slice(0, 40)}..." name is too long`;
+  const rawTitles = "titles" in channel && Array.isArray(channel.titles) ? channel.titles : [];
+  if (rawTitles.length === 0 || rawTitles.length > 10) return `channel "${name}" needs 1 to 10 titles`;
+  const titles: string[] = [];
+  for (const title of rawTitles) {
+    if (typeof title !== "string" || !title.trim()) return `channel "${name}" has an empty title`;
+    const trimmed = title.trim();
+    if (trimmed.length > 300) return `channel "${name}" has a title longer than 300 characters`;
+    titles.push(trimmed);
+  }
+  return {
+    name,
+    titles,
+    subs: "subs" in channel && typeof channel.subs === "number" ? channel.subs : undefined,
+    verified:
+      "verified" in channel && typeof channel.verified === "boolean" ? channel.verified : undefined,
+  };
+}
+
+/** Validate the route body: 1-5 channels plus optional model/provider hints. */
+function parseClassifyChannelsBody(body: unknown): ParsedChannelBody {
+  const channels =
+    body && typeof body === "object" && "channels" in body ? body.channels : undefined;
+  if (!Array.isArray(channels) || channels.length === 0) {
+    return { ok: false, error: "channels array is required and must be non-empty" };
+  }
+  if (channels.length > 5) return { ok: false, error: "at most 5 channels per request" };
+  const inputs: ChannelClassifyInput[] = [];
+  for (const channel of channels) {
+    const parsed = parseChannelInput(channel);
+    if (typeof parsed === "string") return { ok: false, error: parsed };
+    inputs.push(parsed);
+  }
+  const model =
+    body && typeof body === "object" && "model" in body && typeof body.model === "string"
+      ? body.model
+      : undefined;
+  const provider =
+    body && typeof body === "object" && "provider" in body && typeof body.provider === "string"
+      ? body.provider
+      : undefined;
+  return { ok: true, channels: inputs, model, provider };
+}
+
 // ── POST /wallgarden/classify-channels ─────────────────────
 // Channel-level gossip gate: classifies up to five channels from their recent
 // titles and returns DROP/KEEP/ABSTAIN with per-title verdicts. A channel whose
@@ -336,63 +389,13 @@ router.post("/similar", async (req: Request, res: Response) => {
 // the whole request; only gate rejections become 503.
 router.post("/classify-channels", async (req: Request, res: Response) => {
   try {
-    const body: unknown = req.body;
-    const channels =
-      body && typeof body === "object" && "channels" in body ? body.channels : undefined;
-
-    if (!Array.isArray(channels) || channels.length === 0) {
-      return res.status(400).json({ error: "channels array is required and must be non-empty" });
-    }
-    if (channels.length > 5) {
-      return res.status(400).json({ error: "at most 5 channels per request" });
-    }
-
-    const inputs: ChannelClassifyInput[] = [];
-    for (const channel of channels) {
-      if (!channel || typeof channel !== "object") {
-        return res.status(400).json({ error: "each channel needs a name and titles" });
-      }
-      const name = "name" in channel && typeof channel.name === "string" ? channel.name.trim() : "";
-      if (!name) {
-        return res.status(400).json({ error: "each channel needs a non-empty name" });
-      }
-      if (name.length > 200) {
-        return res.status(400).json({ error: `channel "${name.slice(0, 40)}..." name is too long` });
-      }
-      const rawTitles = "titles" in channel && Array.isArray(channel.titles) ? channel.titles : [];
-      if (rawTitles.length === 0 || rawTitles.length > 10) {
-        return res.status(400).json({ error: `channel "${name}" needs 1 to 10 titles` });
-      }
-      const titles: string[] = [];
-      for (const title of rawTitles) {
-        if (typeof title !== "string" || !title.trim()) {
-          return res.status(400).json({ error: `channel "${name}" has an empty title` });
-        }
-        const trimmed = title.trim();
-        if (trimmed.length > 300) {
-          return res.status(400).json({ error: `channel "${name}" has a title longer than 300 characters` });
-        }
-        titles.push(trimmed);
-      }
-      inputs.push({
-        name,
-        titles,
-        subs: "subs" in channel && typeof channel.subs === "number" ? channel.subs : undefined,
-        verified:
-          "verified" in channel && typeof channel.verified === "boolean" ? channel.verified : undefined,
-      });
-    }
-
-    const model =
-      body && typeof body === "object" && "model" in body && typeof body.model === "string"
-        ? body.model
-        : undefined;
-    const provider =
-      body && typeof body === "object" && "provider" in body && typeof body.provider === "string"
-        ? body.provider
-        : undefined;
-
-    const result = await classifyChannels({ channels: inputs, model, provider });
+    const parsed = parseClassifyChannelsBody(req.body);
+    if ("error" in parsed) return res.status(400).json({ error: parsed.error });
+    const result = await classifyChannels({
+      channels: parsed.channels,
+      model: parsed.model,
+      provider: parsed.provider,
+    });
     res.json(result);
   } catch (err) {
     const message =
