@@ -4,6 +4,8 @@ import {
   extractVideoExtractionsFromResponse,
   extractProfileFromResponse,
   extractCandidateClassificationsFromResponse,
+  validateChannelTitle,
+  aggregateChannelVerdict,
 } from "../WallgardenService.js";
 
 // Captured verbatim from Gold Spark (gemma-4-26B) when asked for 100 topics.
@@ -159,4 +161,105 @@ describe("extractCandidateClassificationsFromResponse", () => {
     expect(c).toEqual([{ id: "v1", classification: "ADJACENT", reason: undefined }]);
   });
 });
+
+describe("validateChannelTitle", () => {
+  const gossipRow = (claim: string, overrides: Record<string, unknown> = {}) => ({
+    i: 1,
+    promise: "C",
+    release_form: false,
+    claim,
+    label: "GOSSIP_COMMENTARY",
+    ...overrides,
+  });
+
+  it("forces MUSIC_ARTIST when the title carries a release-form hint", () => {
+    expect(
+      validateChannelTitle("Song Title (Official Music Video)", gossipRow("")),
+    ).toBe("MUSIC_ARTIST");
+  });
+
+  it("returns UNSURE for a gossip label with no claim", () => {
+    expect(validateChannelTitle("Artist arrested in Dubai", gossipRow(""))).toBe("UNSURE");
+  });
+
+  it("returns UNSURE when the claim is invented (not in the title)", () => {
+    expect(
+      validateChannelTitle("Artist arrested in Dubai", gossipRow("he was charged with assault")),
+    ).toBe("UNSURE");
+  });
+
+  it("returns GOSSIP_COMMENTARY when the claim is a real substring", () => {
+    expect(
+      validateChannelTitle("Artist arrested in Dubai after fight", gossipRow("Arrested, in Dubai!")),
+    ).toBe("GOSSIP_COMMENTARY");
+  });
+
+  it("returns UNSURE when a gossip row is marked as a release form", () => {
+    expect(
+      validateChannelTitle(
+        "Artist arrested in Dubai after fight",
+        gossipRow("arrested in dubai", { release_form: true }),
+      ),
+    ).toBe("UNSURE");
+  });
+});
+
+const gossipTitles = (count: number) =>
+  Array.from({ length: count }, (_, i) => `Artist arrested in Dubai (part ${i + 1})`);
+const gossipRows = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({
+    i: i + 1,
+    promise: "C",
+    release_form: false,
+    claim: "arrested in dubai",
+    label: "GOSSIP_COMMENTARY",
+  }));
+const musicTitles = (count: number) =>
+  Array.from({ length: count }, (_, i) => `Live at the Roxy ${i + 1}`);
+const musicRows = (count: number) =>
+  Array.from({ length: count }, (_, i) => ({
+    i: i + 1,
+    promise: "A",
+    release_form: false,
+    claim: "",
+    label: "MUSIC_ARTIST",
+  }));
+
+describe("aggregateChannelVerdict", () => {
+  it("DROPs a gossip-commentary channel with 7 gossip and 1 music title", () => {
+    const titles = [...gossipTitles(7), ...musicTitles(1)];
+    const rows = [...gossipRows(7), ...musicRows(1)];
+    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "GOSSIP_COMMENTARY");
+    expect(verdict).toBe("DROP");
+    expect(evidence).toMatchObject({ n: 8, gossip: 7, music: 1 });
+    expect(evidence.quotes).toEqual(["arrested in dubai"]);
+  });
+
+  it("KEEPs a channel with 2 gossip and 6 music titles", () => {
+    const titles = [...gossipTitles(2), ...musicTitles(6)];
+    const rows = [...gossipRows(2), ...musicRows(6)];
+    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "MUSIC_ARTIST");
+    expect(verdict).toBe("KEEP");
+    expect(evidence).toMatchObject({ n: 8, gossip: 2, music: 6 });
+  });
+
+  it("ABSTAINs when gossip and music titles are balanced", () => {
+    const titles = [...gossipTitles(4), ...musicTitles(4)];
+    const rows = [...gossipRows(4), ...musicRows(4)];
+    expect(aggregateChannelVerdict(titles, rows, "GOSSIP_COMMENTARY").verdict).toBe("ABSTAIN");
+  });
+
+  it("ABSTAINs with fewer than 6 titles", () => {
+    const titles = [...gossipTitles(3), ...musicTitles(2)];
+    const rows = [...gossipRows(3), ...musicRows(2)];
+    expect(aggregateChannelVerdict(titles, rows, "GOSSIP_COMMENTARY").verdict).toBe("ABSTAIN");
+  });
+
+  it("ABSTAINs when the channel label is MIXED", () => {
+    const titles = [...gossipTitles(4), ...musicTitles(4)];
+    const rows = [...gossipRows(4), ...musicRows(4)];
+    expect(aggregateChannelVerdict(titles, rows, "MIXED").verdict).toBe("ABSTAIN");
+  });
+});
+
 
