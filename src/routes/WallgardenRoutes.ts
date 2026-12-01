@@ -356,6 +356,9 @@ router.post("/classify-channels", async (req: Request, res: Response) => {
       if (!name) {
         return res.status(400).json({ error: "each channel needs a non-empty name" });
       }
+      if (name.length > 200) {
+        return res.status(400).json({ error: `channel "${name.slice(0, 40)}..." name is too long` });
+      }
       const rawTitles = "titles" in channel && Array.isArray(channel.titles) ? channel.titles : [];
       if (rawTitles.length === 0 || rawTitles.length > 10) {
         return res.status(400).json({ error: `channel "${name}" needs 1 to 10 titles` });
@@ -365,7 +368,11 @@ router.post("/classify-channels", async (req: Request, res: Response) => {
         if (typeof title !== "string" || !title.trim()) {
           return res.status(400).json({ error: `channel "${name}" has an empty title` });
         }
-        titles.push(title.trim());
+        const trimmed = title.trim();
+        if (trimmed.length > 300) {
+          return res.status(400).json({ error: `channel "${name}" has a title longer than 300 characters` });
+        }
+        titles.push(trimmed);
       }
       inputs.push({
         name,

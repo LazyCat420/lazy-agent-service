@@ -202,6 +202,26 @@ describe("validateChannelTitle", () => {
       ),
     ).toBe("UNSURE");
   });
+
+  it("returns UNSURE for a short fragment claim", () => {
+    expect(validateChannelTitle("Artist arrested in Dubai", gossipRow("ar"))).toBe("UNSURE");
+  });
+
+  it("returns UNSURE for a mid-word claim match", () => {
+    expect(validateChannelTitle("Artist arrested in Dubai", gossipRow("rested"))).toBe("UNSURE");
+  });
+
+  it("returns UNSURE for a release-looking parenthetical that is not a release", () => {
+    expect(
+      validateChannelTitle("Artist arrest (Video of arrest)", {
+        i: 1,
+        promise: "C",
+        release_form: false,
+        claim: "video of arrest",
+        label: "GOSSIP_COMMENTARY",
+      }),
+    ).toBe("GOSSIP_COMMENTARY");
+  });
 });
 
 const gossipTitles = (count: number) =>
@@ -259,6 +279,17 @@ describe("aggregateChannelVerdict", () => {
     const titles = [...gossipTitles(4), ...musicTitles(4)];
     const rows = [...gossipRows(4), ...musicRows(4)];
     expect(aggregateChannelVerdict(titles, rows, "MIXED").verdict).toBe("ABSTAIN");
+  });
+
+  it("ABSTAINs when more than half the rows are unverifiable", () => {
+    const titles = [...musicTitles(3), ...gossipTitles(4)];
+    const rows = [
+      ...musicRows(3),
+      ...gossipTitles(4).map((_, i) => ({ i: i + 1, promise: "C", release_form: false, claim: "", label: "GOSSIP_COMMENTARY" })),
+    ];
+    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "MUSIC_ARTIST");
+    expect(verdict).toBe("ABSTAIN");
+    expect(evidence.unsure).toBe(4);
   });
 });
 

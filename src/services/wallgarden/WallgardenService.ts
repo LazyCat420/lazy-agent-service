@@ -1852,7 +1852,7 @@ const CHANNEL_LABEL_BY_NAME: Record<string, ChannelLabel> = {
 /** A release-form marker in the title ("(Official Video)", "lyric video",
  * "full album") outranks whatever the model labelled it: it IS the music. */
 export const WG_MUSIC_TITLE_HINT_RE =
-  /\b(official\s+(audio|music\s+video|video|lyric\s+video)|lyric\s+video|full\s+album)\b|\((official|audio|video|lyric)[^)]*\)/i;
+  /\b(official\s+(audio|music\s+video|video|lyric\s+video)|lyric\s+video|full\s+album)\b|\((?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\)/i;
 
 /** Lowercase, strip punctuation, collapse whitespace — so "Arrested, in Dubai!"
  * and "arrested in dubai" compare as the same words. */
@@ -1899,7 +1899,11 @@ export function validateChannelTitle(title: string, row: unknown): ChannelLabel 
   if (typedLabel === "GOSSIP_COMMENTARY") {
     const claim = normalizeChannelText(rawClaim);
     if (promise !== "C" || releaseForm || !claim) return "UNSURE";
-    if (!normalizeChannelText(title).includes(claim)) return "UNSURE";
+    // A one/two-letter fragment ("a", "ar") is not a real copied claim.
+    const claimWords = claim.split(" ").filter(Boolean);
+    if (claim.length < 8 && claimWords.length < 2) return "UNSURE";
+    // Word-boundary match, so "ar" cannot match inside "arrested".
+    if (!` ${normalizeChannelText(title)} `.includes(` ${claim} `)) return "UNSURE";
   }
   if (releaseForm && typedLabel !== "MUSIC_ARTIST") return "UNSURE";
   return typedLabel;
@@ -1940,6 +1944,7 @@ export function aggregateChannelVerdict(
 
   const gossipShare = n > 0 ? gossip / n : 0;
   const musicShare = n > 0 ? music / n : 0;
+  const unsureShare = n > 0 ? unsure / n : 0;
   const evidence: ChannelEvidence = { n, gossip, music, media, unsure, quotes };
 
   if (
@@ -1953,6 +1958,13 @@ export function aggregateChannelVerdict(
       `gossip ${gossip}/${n} (${Math.round(gossipShare * 100)}%) ` +
       `with music ${music}/${n} (${Math.round(musicShare * 100)}%)`;
     return { verdict: "DROP", evidence };
+  }
+  // Too many unverifiable rows is not a KEEP: the model failed the evidence
+  // check, so abstain instead of silently blessing the channel.
+  if (unsureShare > 0.5) {
+    evidence.why =
+      `unsure ${unsure}/${n} (${Math.round(unsureShare * 100)}%) above 50%`;
+    return { verdict: "ABSTAIN", evidence };
   }
   if (gossipShare <= 0.25) {
     evidence.why =
