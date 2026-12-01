@@ -211,7 +211,7 @@ describe("validateChannelTitle", () => {
     expect(validateChannelTitle("Artist arrested in Dubai", gossipRow("rested"))).toBe("UNSURE");
   });
 
-  it("returns UNSURE for a release-looking parenthetical that is not a release", () => {
+  it("does not force MUSIC_ARTIST for a non-release parenthetical", () => {
     expect(
       validateChannelTitle("Artist arrest (Video of arrest)", {
         i: 1,
@@ -275,10 +275,23 @@ describe("aggregateChannelVerdict", () => {
     expect(aggregateChannelVerdict(titles, rows, "GOSSIP_COMMENTARY").verdict).toBe("ABSTAIN");
   });
 
-  it("ABSTAINs when the channel label is MIXED", () => {
-    const titles = [...gossipTitles(4), ...musicTitles(4)];
-    const rows = [...gossipRows(4), ...musicRows(4)];
+  it("ABSTAINs when a DROP-eligible distribution has a MIXED channel label", () => {
+    const titles = [...gossipTitles(7), ...musicTitles(1)];
+    const rows = [...gossipRows(7), ...musicRows(1)];
     expect(aggregateChannelVerdict(titles, rows, "MIXED").verdict).toBe("ABSTAIN");
+  });
+
+  it("KEEPs an OTHER-heavy channel instead of treating OTHER as unsure", () => {
+    const titles = ["How streaming royalties work", "Why labels buy catalogs", "Vinyl pressing economics", "Tour pricing"];
+    const rows = titles.map((_, i) => ({ i: i + 1, promise: "D", release_form: false, claim: "", label: "OTHER" }));
+    const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "OTHER");
+    expect(verdict).toBe("KEEP");
+    expect(evidence.unsure).toBe(0);
+    expect(evidence.other).toBe(4);
+  });
+
+  it("ABSTAINs on an empty sample", () => {
+    expect(aggregateChannelVerdict([], [], "GOSSIP_COMMENTARY").verdict).toBe("ABSTAIN");
   });
 
   it("ABSTAINs when more than half the rows are unverifiable", () => {

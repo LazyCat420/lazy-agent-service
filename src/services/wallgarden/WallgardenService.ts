@@ -1824,6 +1824,7 @@ export interface ChannelEvidence {
   music: number;
   media: number;
   unsure: number;
+  other?: number;
   quotes: string[];
   why?: string;
 }
@@ -1924,6 +1925,7 @@ export function aggregateChannelVerdict(
   let music = 0;
   let media = 0;
   let unsure = 0;
+  let other = 0;
   const quotes: string[] = [];
 
   titles.forEach((title, idx) => {
@@ -1937,16 +1939,22 @@ export function aggregateChannelVerdict(
       music++;
     } else if (validated === "MUSIC_MEDIA") {
       media++;
-    } else {
+    } else if (validated === "UNSURE") {
       unsure++;
+    } else {
+      other++;
     }
   });
 
   const gossipShare = n > 0 ? gossip / n : 0;
   const musicShare = n > 0 ? music / n : 0;
   const unsureShare = n > 0 ? unsure / n : 0;
-  const evidence: ChannelEvidence = { n, gossip, music, media, unsure, quotes };
+  const evidence: ChannelEvidence = { n, gossip, music, media, unsure, other, quotes };
 
+  if (n === 0) {
+    evidence.why = "no usable titles";
+    return { verdict: "ABSTAIN", evidence };
+  }
   if (
     n >= 6 &&
     gossip >= 4 &&
