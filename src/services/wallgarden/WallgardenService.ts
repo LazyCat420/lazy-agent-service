@@ -1849,10 +1849,12 @@ const CHANNEL_LABEL_BY_NAME: Record<string, ChannelLabel> = {
   OTHER: "OTHER",
 };
 
-/** A release-form marker in the title ("(Official Video)", "lyric video",
- * "full album") outranks whatever the model labelled it: it IS the music. */
+/** A release-form marker at the title's end ("Song (Official Video)",
+ * "Song - Official Video", "Song lyric video") outranks whatever the model
+ * labelled it: it IS the music. Anchoring avoids treating a people-story
+ * title that merely mentions an official video as a music release. */
 export const WG_MUSIC_TITLE_HINT_RE =
-  /\b(official\s+(audio|music\s+video|video|lyric\s+video)|lyric\s+video|full\s+album)\b|\((?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\)/i;
+  /(?:\((?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\)|\[(?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\]|\s[-–—]\s*official\s+(?:audio|music\s+video|video|lyric\s+video)|(?:lyric\s+video|full\s+album))\s*$/i;
 
 /** Lowercase, strip punctuation, collapse whitespace — so "Arrested, in Dubai!"
  * and "arrested in dubai" compare as the same words. */

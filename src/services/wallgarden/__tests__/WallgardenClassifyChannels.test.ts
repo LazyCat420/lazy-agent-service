@@ -18,7 +18,7 @@ vi.mock("../JetsonGate.js", async (importOriginal) => {
   };
 });
 
-import { classifyChannels } from "../WallgardenService.js";
+import { classifyChannels, validateChannelTitle } from "../WallgardenService.js";
 import { JetsonGateRejectedError, WALLGARDEN_PRIORITY } from "../JetsonGate.js";
 
 const modelReply = (rows: Array<Record<string, unknown>>, label = "MIXED") =>
@@ -39,6 +39,16 @@ beforeEach(() => {
     ok: true,
     json: async () => ({ data: [{ id: "nemotron" }] }),
   })));
+});
+
+describe("validateChannelTitle", () => {
+  it("treats only release-form suffixes as music", () => {
+    const other = { i: 1, promise: "O", release_form: false, claim: "", label: "OTHER" };
+    expect(validateChannelTitle("Song (Official Video)", other)).toBe("MUSIC_ARTIST");
+    expect(validateChannelTitle("Song - Official Music Video", other)).toBe("MUSIC_ARTIST");
+    expect(validateChannelTitle("Song lyric video", other)).toBe("MUSIC_ARTIST");
+    expect(validateChannelTitle("Star breaks silence about official video", other)).toBe("OTHER");
+  });
 });
 
 describe("classifyChannels", () => {
