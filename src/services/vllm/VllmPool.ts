@@ -12,8 +12,9 @@ import logger from "../../logger.js";
  * Set `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` only if `dell1` (`10.0.0.131`)
  * runs a standalone engine again.
  *
- * Load is `num_requests_running + num_requests_waiting` from each engine's
- * `/metrics`, plus this shim's in-flight count for that member. Only live
+ * Load is `requests_running + requests_waiting` from each engine's `/metrics`
+ * (`num_requests_running` / `num_requests_waiting` on vLLM and legacy
+ * TensorFold), plus this shim's in-flight count for that member. Only live
  * members serving the same discovered `/v1/models` model ID are pooled together
  * unless an explicit `x-pool-prefer-member` / `preferredMember` pin targets a
  * specific box for paired A/A calls.

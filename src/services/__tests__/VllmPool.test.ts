@@ -244,6 +244,16 @@ describe("parsePoolGauges", () => {
     expect(parsePoolGauges(text)).toEqual({ running: 2, waiting: 3 });
   });
 
+  it("prefers the live TensorFold names when a scrape exports both spellings", () => {
+    const text = [
+      "tensorfold:requests_running 4",
+      "tensorfold:requests_waiting 6",
+      "tensorfold:num_requests_running 1",
+      "tensorfold:num_requests_waiting 2",
+    ].join("\n");
+    expect(parsePoolGauges(text)).toEqual({ running: 4, waiting: 6 });
+  });
+
   it("sums label sets of the first matching family", () => {
     const text = [
       'vllm:num_requests_running{model="a"} 1',
