@@ -17,6 +17,17 @@ export interface ThinkTagChunk {
 const OPEN_THINK_TAG = "<think>";
 const CLOSE_THINK_TAG = "</think>";
 const ORPHAN_LEADING_THINK_RE = /^([\s\S]*?)<\/think>\s*/i;
+const DEFAULT_ORPHAN_THINK_PROBE_CHARS = 16_384;
+
+export interface ThinkTagParserOptions {
+  /**
+   * Max leading characters held before the first `<think>` / `</think>` tag so
+   * multi-chunk prompt-prefilled orphan `…</think>` reasoning is classified as
+   * `thinking` instead of leaking as `text`. Set `0` to stream tagless prefixes
+   * immediately. Defaults to 16_384.
+   */
+  orphanThinkProbeChars?: number;
+}
 
 /**
  * Extract <think>…</think> blocks from a complete response string, including a
@@ -65,6 +76,14 @@ export class ThinkTagParser {
   private sawThinkBoundary = false;
   private trimLeadingWhitespace = false;
   private buffer = "";
+  private readonly orphanThinkProbeChars: number;
+
+  constructor(options?: ThinkTagParserOptions) {
+    this.orphanThinkProbeChars = Math.max(
+      0,
+      options?.orphanThinkProbeChars ?? DEFAULT_ORPHAN_THINK_PROBE_CHARS,
+    );
+  }
 
   feed(chunk: string): ThinkTagChunk[] {
     this.buffer += chunk;
@@ -101,10 +120,11 @@ export class ThinkTagParser {
       if (!this.buffer) return false;
       this.trimLeadingWhitespace = false;
     }
-    const openIndex = this.buffer.indexOf(OPEN_THINK_TAG);
+    const lower = this.buffer.toLowerCase();
+    const openIndex = lower.indexOf(OPEN_THINK_TAG);
     const orphanCloseIndex = this.sawThinkBoundary
       ? -1
-      : this.buffer.indexOf(CLOSE_THINK_TAG);
+      : lower.indexOf(CLOSE_THINK_TAG);
     if (orphanCloseIndex !== -1 && (openIndex === -1 || orphanCloseIndex < openIndex)) {
       const thinkContent = this.buffer.slice(0, orphanCloseIndex);
       if (thinkContent) {
@@ -125,11 +145,17 @@ export class ThinkTagParser {
       this.sawThinkBoundary = true;
       return true;
     }
+    if (!this.sawThinkBoundary && this.buffer.length < this.orphanThinkProbeChars) {
+      return false;
+    }
     const partialMatch = Math.max(
-      this._partialTag(this.buffer, OPEN_THINK_TAG),
-      this.sawThinkBoundary ? 0 : this._partialTag(this.buffer, CLOSE_THINK_TAG),
+      this._partialTag(lower, OPEN_THINK_TAG),
+      this.sawThinkBoundary ? 0 : this._partialTag(lower, CLOSE_THINK_TAG),
     );
     this._emitSafeTail(results, "text", partialMatch);
+    if (!this.sawThinkBoundary && this.orphanThinkProbeChars > 0) {
+      this.sawThinkBoundary = true;
+    }
     return false;
   }
 

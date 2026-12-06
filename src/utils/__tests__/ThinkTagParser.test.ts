@@ -111,11 +111,34 @@ describe("ThinkTagParser (streaming)", () => {
     ]);
   });
 
-  it("streams normal tagless text immediately without buffering until flush", () => {
+  it("buffers multi-chunk orphan leading reasoning until </think> so nothing leaks as text", () => {
     const parser = new ThinkTagParser();
-    expect(parser.feed("Hello")).toEqual([{ type: "text", content: "Hello" }]);
-    expect(parser.feed(" world")).toEqual([{ type: "text", content: " world" }]);
+    expect(parser.feed("reason")).toEqual([]);
+    expect(parser.feed("ing step 2")).toEqual([]);
+    expect(parser.feed("</thi")).toEqual([]);
+    expect(parser.feed('nk>  {"ok":true}')).toEqual([
+      { type: "thinking", content: "reasoning step 2" },
+      { type: "text", content: '{"ok":true}' },
+    ]);
+    expect(parser.feed(" tail")).toEqual([{ type: "text", content: " tail" }]);
     expect(parser.flush()).toEqual([]);
+  });
+
+  it("flushes short tagless text cleanly and stops buffering once probe limit is reached", () => {
+    const shortParser = new ThinkTagParser();
+    expect(shortParser.feed("Hello")).toEqual([]);
+    expect(shortParser.feed(" world")).toEqual([]);
+    expect(shortParser.flush()).toEqual([{ type: "text", content: "Hello world" }]);
+
+    const bounded = new ThinkTagParser({ orphanThinkProbeChars: 8 });
+    expect(bounded.feed("Hello")).toEqual([]);
+    expect(bounded.feed(" world")).toEqual([{ type: "text", content: "Hello world" }]);
+    expect(bounded.feed("!")).toEqual([{ type: "text", content: "!" }]);
+    expect(bounded.flush()).toEqual([]);
+
+    const immediate = new ThinkTagParser({ orphanThinkProbeChars: 0 });
+    expect(immediate.feed("Hello")).toEqual([{ type: "text", content: "Hello" }]);
+    expect(immediate.flush()).toEqual([]);
   });
 });
 
