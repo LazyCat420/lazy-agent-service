@@ -41,7 +41,7 @@ it("returns one vector per text in input order, in the same space as a single re
   expect(result).toMatchObject({ provider: "jetson-embedding", model: "embeddinggemma-2", dimensions: 768, space: embeddingSpace(768) });
   expect(result.embeddings).toHaveLength(18);
   result.embeddings.forEach((vector, i) => expect(vector[i]).toBe(1));
-  expect(requests.map(request => request.input.length)).toEqual([16, 2]);
+  expect(requests.map(request => request.input.length)).toEqual([8, 8, 2]);
   expect(requests.every(request => request.input_type === "query")).toBe(true);
 });
 

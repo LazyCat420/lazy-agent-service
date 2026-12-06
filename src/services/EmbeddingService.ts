@@ -422,7 +422,7 @@ const EmbeddingService = {
   },
   /**
    * Embed several texts in one request. The shared Jetson client packs unique
-   * uncached chunks into ≤16-input calls through its single queue and logs ONE
+   * uncached chunks into ≤8-input / ≤7000-byte calls through its single queue and logs ONE
    * request row (counts only, never the texts — corpus reindexes would
    * otherwise copy the corpus into the request log). Other providers fall back
    * to generate().

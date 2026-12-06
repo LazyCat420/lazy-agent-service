@@ -6,8 +6,12 @@ export const EMBEDDING_PROVIDER = "jetson-embedding";
 export const EMBEDDING_MODEL = "embeddinggemma-2";
 export const EMBEDDING_REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 export const CHUNK_BYTES = 1800;
-export const MAX_BATCH_CHUNKS = 16;
-export const MAX_BATCH_BYTES = 16_000;
+// Jetson embeddinggemma-2 (:8001/v1/embeddings) enforces two hard HTTP 400 caps
+// (verified live 2026-12-06): `batch_limit_exceeded` (>8 inputs) and
+// `token_limit_exceeded` (>8192 tokens; dense numeric financial text at 8x1800B
+// exceeds 8192 tokens, while <=7000 UTF-8 bytes stays safely under the cap).
+export const MAX_BATCH_CHUNKS = 8;
+export const MAX_BATCH_BYTES = 7_000;
 const EMBED_CACHE_MAX = 512;
 const EMBED_CACHE_TTL_MS = 5 * 60_000;
 const TRANSIENT_RETRY_DELAY_MS = 250;

@@ -209,26 +209,28 @@ describe("shared EmbeddingGemma 2 contract", () => {
     expect((await pNet).embedding).toHaveLength(768);
     expect(flakyNet).toHaveBeenCalledTimes(2);
   });
-  it("limits the item count (16) and aggregate bytes (16000) when packing a corpus batch", async () => {
+  it("limits the item count (8) and aggregate bytes (7000) to match Jetson server caps", async () => {
     const sizes: number[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
       if (!init?.body) return health();
       const body = JSON.parse(init.body);
       sizes.push(body.input.length);
+      expect(body.input.length).toBeLessThanOrEqual(8);
       expect(body.input.length).toBeLessThanOrEqual(MAX_BATCH_CHUNKS);
+      expect(body.input.reduce((sum: number, text: string) => sum + Buffer.byteLength(text), 0)).toBeLessThanOrEqual(7_000);
       expect(body.input.reduce((sum: number, text: string) => sum + Buffer.byteLength(text), 0)).toBeLessThanOrEqual(MAX_BATCH_BYTES);
       return new Response(JSON.stringify({ data: body.input.map((_text: string, index: number) => ({ index, embedding: Array(768).fill(1) })) }));
     }));
-    // 11 distinct 1600-byte strings -> 10 * 1600 = 16000 bytes in batch 1, 1 in batch 2.
+    // 11 distinct 1600-byte strings -> 4 * 1600 = 6400 <= 7000 bytes per batch: [4, 4, 3].
     const byteBound = Array.from({ length: 11 }, (_, i) => `${String(i).padStart(2, "0")}${"a".repeat(1598)}`);
     expect(await EmbeddingGemma2Client.embedMany(byteBound)).toHaveLength(11);
-    expect(sizes).toEqual([10, 1]);
+    expect(sizes).toEqual([4, 4, 3]);
 
-    // 19 distinct short strings -> capped at 16 chunks in batch 1, 3 in batch 2.
+    // 19 distinct short strings -> capped at 8 chunks per batch (Jetson batch_limit_exceeded): [8, 8, 3].
     sizes.length = 0;
     const countBound = Array.from({ length: 19 }, (_, i) => `short-doc-${i}`);
     expect(await EmbeddingGemma2Client.embedMany(countBound)).toHaveLength(19);
-    expect(sizes).toEqual([16, 3]);
+    expect(sizes).toEqual([8, 8, 3]);
   });
   it("rejects wrong dimensions", async () => {
     vi.stubGlobal("fetch", vi.fn(async (_url, init) => !init?.body ? health() : new Response(JSON.stringify({ data: [{ index: 0, embedding: [1] }] }))));
