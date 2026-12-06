@@ -97,6 +97,15 @@ describe("Dynamic Model Resolution & Role Tiering", () => {
 
     const profile = await ProfileRegistry.loadProfile("trading-junior-analyst-v1");
     expect(profile).not.toBeNull();
+    expect(profile!.model_constraints.default_model).toBe("auto");
+    expect(profile!.model_constraints.allowed_models).toEqual(["auto"]);
+    expect(profile!.model_constraints.provider_by_model).toBeUndefined();
+
+    const analyst = await ProfileRegistry.loadProfile("trading-analyst-v1");
+    expect(analyst).not.toBeNull();
+    expect(analyst!.model_constraints.default_model).toBe("auto");
+    expect(analyst!.model_constraints.allowed_models).toEqual(["auto"]);
+    expect(analyst!.model_constraints.allowed_providers).not.toContain("lmstudio");
 
     // Junior analyst role normally prefers Jetson, but single-box fallback routes to Gold Spark
     const resolved = DynamicModelResolver.resolveProviderAndModel(

@@ -107,10 +107,12 @@ function stubUpstreamFetch(specs: Record<string, UpstreamMockSpec>) {
 
 describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
   const prevEnableJetson2 = process.env.ENABLE_JETSON_2;
+  const prevEnableDell1 = process.env.ENABLE_DELL1;
 
   beforeEach(() => {
     resetPoolState();
     delete process.env.ENABLE_JETSON_2;
+    delete process.env.ENABLE_DELL1;
   });
 
   afterEach(() => {
@@ -121,10 +123,15 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
     } else {
       process.env.ENABLE_JETSON_2 = prevEnableJetson2;
     }
+    if (prevEnableDell1 === undefined) {
+      delete process.env.ENABLE_DELL1;
+    } else {
+      process.env.ENABLE_DELL1 = prevEnableDell1;
+    }
   });
 
-  it("returns 200 pool-status with dynamic /v1/models discovery, gauges, and omits jetson-2 + gold-spark-vision", async () => {
-    stubUpstreamFetch({
+  it("returns 200 pool-status with dynamic /v1/models discovery, gauges, and omits dell1, jetson-2 + gold-spark-vision by default", async () => {
+    const fetchMock = stubUpstreamFetch({
       [GOLD_SPARK]: { models: ["Qwen3.6-122B-A10B-NVFP4", "gliner"] },
       [JETSON]: { models: ["nemotron-35b"] },
       [D131]: { models: ["DeepSeek-V4.1-Flash-1017"], running: 1, waiting: 0 },
@@ -136,12 +143,14 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
     expect(statusCode).toBe(200);
     expect(body.ok).toBe(true);
     expect(Number.isNaN(Date.parse(body.timestamp))).toBe(false);
-    expect(body.healthy_generation_boxes).toBe(4);
+    expect(body.healthy_generation_boxes).toBe(3);
 
     const names = body.upstreams.map((u) => u.name);
-    expect(names).toEqual(["gold-spark", "jetson", "dell1", "dell2"]);
+    expect(names).toEqual(["gold-spark", "jetson", "dell2"]);
+    expect(names).not.toContain("dell1");
     expect(names).not.toContain("jetson-2");
     expect(names).not.toContain("gold-spark-vision");
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).startsWith(D131))).toBe(false);
 
     const goldSpark = body.upstreams.find((u) => u.name === "gold-spark");
     expect(goldSpark).toMatchObject({
@@ -160,6 +169,22 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
       waiting: 3,
       cooldown_remaining_ms: 0,
     });
+  });
+
+  it("includes dell1 in pool-status when ENABLE_DELL1=1", async () => {
+    process.env.ENABLE_DELL1 = "1";
+    stubUpstreamFetch({
+      [GOLD_SPARK]: { up: false },
+      [JETSON]: { up: false },
+      [D131]: { up: true, models: ["DeepSeek-V4.1-Flash-1017"], running: 1, waiting: 0 },
+      [D37]: { up: false },
+    });
+
+    const statusRes = await getJson("/vllm-shim/pool-status");
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.body.upstreams.map((u) => u.name)).toEqual(["gold-spark", "jetson", "dell1", "dell2"]);
+    expect(statusRes.body.healthy_generation_boxes).toBe(1);
+    expect(statusRes.body.ok).toBe(true);
   });
 
   it("includes jetson-2 when ENABLE_JETSON_2=1 without counting embedding-only box as healthy generation", async () => {
@@ -186,6 +211,7 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
   });
 
   it("reports cooldown_remaining_ms > 0 and skips /v1/models round-trip when a pool member is marked down", async () => {
+    process.env.ENABLE_DELL1 = "1";
     const fetchMock = stubUpstreamFetch({
       [GOLD_SPARK]: { models: ["Qwen3.6-122B-A10B-NVFP4"] },
       [JETSON]: { up: false },

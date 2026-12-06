@@ -105,6 +105,9 @@ const GAUGE_STALE_MAX_MS = 10_000;
 /** `/v1/models` liveness/model-id cache lifetime. */
 const MODEL_TTL_MS = 10_000;
 
+/** Short re-probe delay after a strike-1 transient `/v1/models` blip. */
+const MODEL_RETRY_TTL_MS = 2_000;
+
 /** How long a session's affinity survives without another request. */
 const AFFINITY_TTL_MS = 600_000;
 
@@ -131,6 +134,7 @@ interface HealthSample {
   at: number;
   up: boolean;
   model: string | null;
+  ttlMs: number;
 }
 
 const gaugeCache = new Map<string, GaugeSample>();
@@ -326,10 +330,10 @@ export async function readGauges(member: PoolMember): Promise<GaugeSample> {
 /** Probe one member's `/v1/models` for liveness and its served model id. */
 async function probeHealth(member: PoolMember): Promise<HealthSample> {
   if (poolMemberDown(member)) {
-    return { at: Date.now(), up: false, model: null };
+    return { at: Date.now(), up: false, model: null, ttlMs: MODEL_TTL_MS };
   }
   const cached = healthCache.get(member.name);
-  if (cached && Date.now() - cached.at < MODEL_TTL_MS) return cached;
+  if (cached && Date.now() - cached.at < cached.ttlMs) return cached;
   const pending = healthPending.get(member.name);
   if (pending) return pending;
 
@@ -338,12 +342,19 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
       const strikes = (probeFailures.get(member.name) || 0) + 1;
       probeFailures.set(member.name, strikes);
       lastFailureAt.set(member.name, Date.now());
-      if (strikes >= PROBE_STRIKE_LIMIT) {
+      const stillUp = strikes < PROBE_STRIKE_LIMIT;
+      if (!stillUp) {
         markDown(member, `${reason} (${strikes} consecutive probe failures)`);
       }
-      // One strike keeps the member eligible: a transient blip must not evict
-      // a healthy box. Its model id is unknown for this probe, though.
-      return { at: Date.now(), up: strikes < PROBE_STRIKE_LIMIT, model: null };
+      // One strike keeps the member eligible AND preserves its last known model
+      // across a transient blip, with a shorter retry TTL so recovery or a real
+      // strike-2 outage is observed promptly instead of waiting 10 s.
+      return {
+        at: Date.now(),
+        up: stillUp,
+        model: stillUp ? cached?.model ?? null : null,
+        ttlMs: stillUp ? MODEL_RETRY_TTL_MS : MODEL_TTL_MS,
+      };
     };
 
     let sample: HealthSample;
@@ -352,7 +363,12 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
         signal: AbortSignal.timeout(probeTimeoutMs()),
       });
       if (response.ok) {
-        sample = { at: Date.now(), up: true, model: pickPoolModel(await response.json()) };
+        sample = {
+          at: Date.now(),
+          up: true,
+          model: pickPoolModel(await response.json()),
+          ttlMs: MODEL_TTL_MS,
+        };
         probeFailures.set(member.name, 0);
         downUntil.delete(member.name);
       } else {

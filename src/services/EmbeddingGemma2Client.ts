@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ProviderError } from "../utils/errors.ts";
 import type { EmbeddingContent } from "../types/provider.ts";
 
@@ -5,12 +6,97 @@ export const EMBEDDING_PROVIDER = "jetson-embedding";
 export const EMBEDDING_MODEL = "embeddinggemma-2";
 export const EMBEDDING_REVISION = "914f7f89142e33e77833254d9c9b90c3cef7303b";
 export const CHUNK_BYTES = 1800;
+export const MAX_BATCH_CHUNKS = 16;
+export const MAX_BATCH_BYTES = 16_000;
+const EMBED_CACHE_MAX = 512;
+const EMBED_CACHE_TTL_MS = 5 * 60_000;
+const TRANSIENT_RETRY_DELAY_MS = 250;
+const MAX_RETRY_AFTER_SEC = 10;
+const RATE_LIMIT_MAX_RETRIES = 2;
+
 export function embeddingSpace(dimensions = 768) {
   return `google/embeddinggemma-2@${EMBEDDING_REVISION}:${dimensions}:retrieval:utf8-${CHUNK_BYTES}-mean-l2-v1`;
 }
 const baseUrl = () => (process.env.HARNESS_EMBEDDING_URL || "http://10.0.0.30:8001/v1").replace(/\/$/, "");
 let queue: Promise<unknown> = Promise.resolve();
 let identityCheckedAt = 0;
+const chunkCache = new Map<string, { vector: number[]; at: number }>();
+
+/** Clear the bounded in-memory chunk LRU cache (used by tests). */
+export function clearEmbeddingCache(): void {
+  chunkCache.clear();
+}
+
+function chunkCacheKey(task: string | undefined, dimensions: number, chunk: string): string {
+  return createHash("sha256").update(`${task ?? ""}\0${dimensions}\0${chunk}`).digest("hex");
+}
+
+function getCachedVector(key: string, now: number): number[] | undefined {
+  const entry = chunkCache.get(key);
+  if (!entry) return undefined;
+  if (now - entry.at >= EMBED_CACHE_TTL_MS) {
+    chunkCache.delete(key);
+    return undefined;
+  }
+  // Delete-then-set refreshes insertion order for true LRU eviction.
+  chunkCache.delete(key);
+  chunkCache.set(key, entry);
+  return entry.vector;
+}
+
+function setCachedVector(key: string, vector: number[], now: number): void {
+  chunkCache.delete(key);
+  chunkCache.set(key, { vector, at: now });
+  while (chunkCache.size > EMBED_CACHE_MAX) {
+    const oldest = chunkCache.keys().next().value;
+    if (oldest === undefined) break;
+    chunkCache.delete(oldest);
+  }
+}
+
+function addVector(target: number[], vector: number[]): void {
+  for (let d = 0; d < vector.length; d++) target[d] += vector[d];
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/** Parse numeric delta-seconds or RFC 9110 HTTP-date Retry-After; null if invalid or > 10s. */
+export function parseRetryAfterSeconds(raw: string | null, nowMs = Date.now()): number | null {
+  if (raw === null || raw.trim() === "") return 1;
+  const trimmed = raw.trim();
+  const numeric = Number(trimmed);
+  if (!Number.isNaN(numeric)) {
+    return Number.isFinite(numeric) && numeric >= 0 && numeric <= MAX_RETRY_AFTER_SEC ? numeric : null;
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) return null;
+  const delaySec = (targetMs - nowMs) / 1000;
+  return delaySec <= MAX_RETRY_AFTER_SEC ? Math.max(0, delaySec) : null;
+}
+
+function isRetryableNetworkError(error: unknown): boolean {
+  return !(error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError"));
+}
+
+function packMicroBatches<T extends { input: string }>(items: T[]): T[][] {
+  const batches: T[][] = [];
+  for (let offset = 0; offset < items.length;) {
+    const batch: T[] = [];
+    let bytes = 0;
+    while (offset < items.length && batch.length < MAX_BATCH_CHUNKS) {
+      const item = items[offset];
+      const size = Buffer.byteLength(item.input);
+      if (batch.length && bytes + size > MAX_BATCH_BYTES) break;
+      batch.push(item);
+      bytes += size;
+      offset++;
+    }
+    batches.push(batch);
+  }
+  return batches;
+}
 
 /** Byte-bounded chunks avoid assuming that character counts equal token counts. */
 export function embeddingChunks(text: string): string[] {
@@ -55,31 +141,58 @@ async function checkIdentity() {
   identityCheckedAt = Date.now();
 }
 
+async function parseEmbeddingResponse(response: Response, expectedCount: number, dimensions: number): Promise<number[][]> {
+  const payload = await response.json() as { data?: { index: number; embedding: number[] }[] };
+  if (!Array.isArray(payload.data) || payload.data.length !== expectedCount) {
+    throw new ProviderError(EMBEDDING_PROVIDER, "Embedding response count mismatch", 502);
+  }
+  const ordered = payload.data.sort((a, b) => a.index - b.index);
+  return ordered.map((item, index) => {
+    if (item.index !== index || !Array.isArray(item.embedding) || item.embedding.length !== dimensions || !item.embedding.every(Number.isFinite)) {
+      throw new ProviderError(EMBEDDING_PROVIDER, "Embedding response order/dimensions invalid", 502);
+    }
+    return normalizeVector(item.embedding);
+  });
+}
+
 async function request(inputs: string[], task: string | undefined, dimensions: number): Promise<number[][]> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const response = await fetch(`${baseUrl()}/embeddings`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(60_000),
-      body: JSON.stringify({ model: EMBEDDING_MODEL, input: inputs, encoding_format: "float", dimensions, ...(task ? { input_type: task } : {}) }),
-    });
-    if (response.status === 429 && attempt < 2) {
-      const delay = Number(response.headers.get("Retry-After") || "1");
-      if (!Number.isFinite(delay) || delay < 0 || delay > 10) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding service busy", 429);
-      await new Promise(resolve => setTimeout(resolve, delay * 1000));
+  const body = JSON.stringify({
+    model: EMBEDDING_MODEL, input: inputs, encoding_format: "float", dimensions, ...(task ? { input_type: task } : {}),
+  });
+  let rateLimitRetries = 0;
+  let transientRetried = false;
+  for (;;) {
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl()}/embeddings`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(60_000), body,
+      });
+    } catch (error: unknown) {
+      if (!transientRetried && isRetryableNetworkError(error)) {
+        transientRetried = true;
+        await sleep(TRANSIENT_RETRY_DELAY_MS);
+        continue;
+      }
+      throw error;
+    }
+    if (response.status === 429 && rateLimitRetries < RATE_LIMIT_MAX_RETRIES) {
+      const delay = parseRetryAfterSeconds(response.headers.get("Retry-After"));
+      void response.body?.cancel().catch(() => undefined);
+      if (delay === null) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding service busy", 429);
+      rateLimitRetries++;
+      await sleep(delay * 1000);
       continue;
     }
-    // Refusals (including quarantine/503 and token limits) are never retried.
+    if ((response.status === 502 || response.status === 504) && !transientRetried) {
+      void response.body?.cancel().catch(() => undefined);
+      transientRetried = true;
+      await sleep(TRANSIENT_RETRY_DELAY_MS);
+      continue;
+    }
+    // Refusals (including 400 token limits and 503 quarantine) are never retried.
     if (!response.ok) throw new ProviderError(EMBEDDING_PROVIDER, `Embedding request refused (HTTP ${response.status})`, response.status);
-    const payload = await response.json() as { data?: { index: number; embedding: number[] }[] };
-    if (!Array.isArray(payload.data) || payload.data.length !== inputs.length) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding response count mismatch", 502);
-    const ordered = payload.data.sort((a, b) => a.index - b.index);
-    return ordered.map((item, index) => {
-      if (item.index !== index || !Array.isArray(item.embedding) || item.embedding.length !== dimensions || !item.embedding.every(Number.isFinite)) {
-        throw new ProviderError(EMBEDDING_PROVIDER, "Embedding response order/dimensions invalid", 502);
-      }
-      return normalizeVector(item.embedding);
-    });
+    return parseEmbeddingResponse(response, inputs.length, dimensions);
   }
-  throw new ProviderError(EMBEDDING_PROVIDER, "Embedding service busy", 429);
 }
 
 export const EmbeddingGemma2Client = {
@@ -88,22 +201,32 @@ export const EmbeddingGemma2Client = {
     if (!Number.isInteger(dimensions) || dimensions < 128 || dimensions > 768) throw new ProviderError(EMBEDDING_PROVIDER, "Dimensions must be 128–768", 400);
     if (!texts.length || texts.some(text => typeof text !== "string" || !text.trim())) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding requires non-empty text", 400);
     const job = queue.then(async () => {
-      await checkIdentity();
-      const chunks = texts.flatMap((text, owner) => embeddingChunks(text).map(input => ({ input, owner })));
       const sums = texts.map(() => Array<number>(dimensions).fill(0));
-      // Pack at most eight chunks under a conservative aggregate byte budget.
-      // The server remains responsible for exact tokenizer admission.
-      for (let offset = 0; offset < chunks.length;) {
-        const batch: typeof chunks = [];
-        let bytes = 0;
-        while (offset < chunks.length && batch.length < 8) {
-          const chunk = chunks[offset];
-          const size = Buffer.byteLength(chunk.input);
-          if (batch.length && bytes + size > 7000) break;
-          batch.push(chunk); bytes += size; offset++;
+      const pending = new Map<string, { input: string; key: string; owners: number[] }>();
+      const now = Date.now();
+      for (let owner = 0; owner < texts.length; owner++) {
+        for (const input of embeddingChunks(texts[owner])) {
+          const key = chunkCacheKey(inputType, dimensions, input);
+          const cached = getCachedVector(key, now);
+          if (cached) { addVector(sums[owner], cached); continue; }
+          const existing = pending.get(key);
+          if (existing) existing.owners.push(owner);
+          else pending.set(key, { input, key, owners: [owner] });
         }
-        const vectors = await request(batch.map(chunk => chunk.input), inputType, dimensions);
-        batch.forEach((chunk, i) => vectors[i].forEach((value, d) => sums[chunk.owner][d] += value));
+      }
+      const uniqueMisses = [...pending.values()];
+      if (uniqueMisses.length > 0) {
+        await checkIdentity();
+        // Pack unique uncached chunks up to MAX_BATCH_CHUNKS / MAX_BATCH_BYTES.
+        // The server remains responsible for exact tokenizer admission.
+        for (const batch of packMicroBatches(uniqueMisses)) {
+          const vectors = await request(batch.map(item => item.input), inputType, dimensions);
+          const storedAt = Date.now();
+          batch.forEach((item, i) => {
+            setCachedVector(item.key, vectors[i], storedAt);
+            for (const owner of item.owners) addVector(sums[owner], vectors[i]);
+          });
+        }
       }
       return sums.map(normalizeVector);
     });
@@ -112,7 +235,7 @@ export const EmbeddingGemma2Client = {
   },
   async generate(content: EmbeddingContent, task?: string, dimensions = 768) {
     if (typeof content !== "string") throw new ProviderError(EMBEDDING_PROVIDER, "This embedding endpoint returns one text vector; use individual requests for multiple documents", 400);
-    const [embedding] = await this.embedMany([content], task || "", dimensions);
+    const [embedding] = await this.embedMany([content], task, dimensions);
     return { embedding, dimensions };
   },
 };

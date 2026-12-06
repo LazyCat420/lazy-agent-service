@@ -1,4 +1,5 @@
 import { CreateRunRequest, RunEvent, RunResult } from "../../src/types/run.ts";
+import { DynamicModelResolver } from "../../src/services/DynamicModelResolver.ts";
 import { RunExecutionEngine } from "../../src/services/RunExecutionEngine.ts";
 import { ProfileRegistry } from "../../src/services/ProfileRegistry.ts";
 import { RunStore } from "../../src/services/RunStore.ts";
@@ -9,7 +10,7 @@ vi.mock("../../src/core/loop/RunsAdapter.ts", () => ({
   runCoreLoopForRun: (...args: unknown[]) => runsLoop.run(...args),
 }));
 import { RunEvidenceStore } from "../../src/platform/verify/RunEvidenceStore.ts";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -23,12 +24,25 @@ describe("Authoritative Run API Contract & State Machine Tests", () => {
     ProfileRegistry.clear();
     RunEvidenceStore.getGlobalInstance().clearAll();
     vi.restoreAllMocks();
+    DynamicModelResolver.setMockStatuses([
+      {
+        instanceId: "vllm-2",
+        baseUrl: "http://10.0.0.141:8000",
+        nickname: "Gold Spark",
+        models: ["live-test-model"],
+        online: true,
+      },
+    ]);
     // Load profiles from the workspace profiles/ directory
     await ProfileRegistry.loadProfilesFromDisk(profilesDir);
     for (const id of ProfileRegistry.getRegisteredProfileIds()) {
       const profile = await ProfileRegistry.loadProfile(id);
       ProfileRegistry.registerProfile({ ...profile!, plugins: {} });
     }
+  });
+
+  afterEach(() => {
+    DynamicModelResolver.setMockStatuses(null);
   });
 
   it("isolates execution requests across concurrent runs", async () => {

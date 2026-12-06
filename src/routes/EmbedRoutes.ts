@@ -1,7 +1,8 @@
 import { asyncHandler } from "@rodrigo-barraza/utilities-library/express";
 import express, { Request, Response, NextFunction } from "express";
+import { runtimeAuth } from "../middleware/RuntimeAuth.ts";
 import { ProviderError } from "../utils/errors.ts";
-import EmbeddingService from "../services/EmbeddingService.ts";
+import EmbeddingService, { assertEmbeddingProviderAllowed } from "../services/EmbeddingService.ts";
 import EmbeddingCorpusService from "../services/EmbeddingCorpusService.ts";
 
 const router = express.Router();
@@ -114,6 +115,12 @@ router.post(
   asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     try {
       const body: EmbedRequestBody = req.body;
+      if (body.provider !== undefined && typeof body.provider !== "string") {
+        throw new ProviderError("server", "provider must be a string", 400);
+      }
+      if (typeof body.provider === "string" && body.provider.length > 0) {
+        assertEmbeddingProviderAllowed(body.provider);
+      }
       const options = buildEmbedOptions(req, body);
 
       // Text batch: one vector per input, in input order, same space as `text`.
@@ -158,6 +165,7 @@ router.get(
  */
 router.post(
   "/corpora/run",
+  runtimeAuth,
   asyncHandler(async (_req: Request, res: Response) => {
     EmbeddingCorpusService.runAll().catch(() => undefined);
     res.status(202).json({ started: true });

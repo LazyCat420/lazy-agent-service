@@ -364,34 +364,64 @@ describe("/vllm-shim/qwen is not one of the legacy routes", () => {
     expect(VllmShimService.resolveUpstream("/vllm-shim/dell2/v1/chat/completions")?.upstreamUrl).toBe(D37);
   });
 
-  it("a legacy /dell1 models body-read failure still parks the upstream (QP-R1)", async () => {
+  it("disables legacy /dell1 route by default unless ENABLE_DELL1=1 (zero upstream round-trips)", async () => {
+    const prev = process.env.ENABLE_DELL1;
+    delete process.env.ENABLE_DELL1;
+    try {
+      expect(VllmShimService.upstreamEnabled("dell1")).toBe(false);
+      const fetchMock = installFetch({ [D131]: {}, [D37]: {} });
+      const res = shimResponse();
+      await VllmShimService.handle(
+        { originalUrl: "/vllm-shim/dell1/v1/models", method: "GET", headers: {}, body: undefined } as unknown as ExpressRequest,
+        res as unknown as ExpressResponse,
+      );
+      expect(res.statusCode).toBe(404);
+      expect(JSON.parse(res.output)).toMatchObject({ upstream: "dell1", disabled: true });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      process.env.ENABLE_DELL1 = "1";
+      expect(VllmShimService.upstreamEnabled("dell1")).toBe(true);
+    } finally {
+      if (prev === undefined) delete process.env.ENABLE_DELL1;
+      else process.env.ENABLE_DELL1 = prev;
+    }
+  });
+
+  it("a legacy /dell1 models body-read failure still parks the upstream when opted in (QP-R1)", async () => {
     // Pre-pool, ANY failure of a /v1/models call — including a body read that
     // dies after the 200 headers — marked the box unreachable. The pool
     // refactor must not drop that for the legacy routes.
-    const fetchMock = installFetch({ [D131]: { modelsDiesMidBody: true }, [D37]: {} });
-    const request = {
-      originalUrl: "/vllm-shim/dell1/v1/models",
-      method: "GET",
-      headers: {},
-      body: undefined,
-    };
-    const res = shimResponse();
-    await VllmShimService.handle(
-      request as unknown as ExpressRequest,
-      res as unknown as ExpressResponse,
-    );
-    expect(res.statusCode).toBe(502);
-    expect(VllmShimService.upstreamUnreachable("dell1")).toBe(true);
+    const prev = process.env.ENABLE_DELL1;
+    process.env.ENABLE_DELL1 = "1";
+    try {
+      const fetchMock = installFetch({ [D131]: { modelsDiesMidBody: true }, [D37]: {} });
+      const request = {
+        originalUrl: "/vllm-shim/dell1/v1/models",
+        method: "GET",
+        headers: {},
+        body: undefined,
+      };
+      const res = shimResponse();
+      await VllmShimService.handle(
+        request as unknown as ExpressRequest,
+        res as unknown as ExpressResponse,
+      );
+      expect(res.statusCode).toBe(502);
+      expect(VllmShimService.upstreamUnreachable("dell1")).toBe(true);
 
-    // The next probe is answered locally: no new upstream round trip.
-    const callsBefore = fetchMock.mock.calls.length;
-    const res2 = shimResponse();
-    await VllmShimService.handle(
-      request as unknown as ExpressRequest,
-      res2 as unknown as ExpressResponse,
-    );
-    expect(res2.statusCode).toBe(503);
-    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+      // The next probe is answered locally: no new upstream round trip.
+      const callsBefore = fetchMock.mock.calls.length;
+      const res2 = shimResponse();
+      await VllmShimService.handle(
+        request as unknown as ExpressRequest,
+        res2 as unknown as ExpressResponse,
+      );
+      expect(res2.statusCode).toBe(503);
+      expect(fetchMock.mock.calls.length).toBe(callsBefore);
+    } finally {
+      if (prev === undefined) delete process.env.ENABLE_DELL1;
+      else process.env.ENABLE_DELL1 = prev;
+    }
   });
 });
 
@@ -624,6 +654,38 @@ describe("review fixes (QP-1..QP-6)", () => {
     });
     expect(proxyFailover.headers["x-pool-box"]).toBe("10.0.0.37");
     expect(proxyFailover.headers["x-pool-fallback"]).toBe("1");
+  });
+
+  it("preserves prior model on warm strike-1 blip and re-probes after the 2s retry TTL", async () => {
+    vi.useFakeTimers();
+    try {
+      installFetch({ [D37]: { running: 0, model: MODEL }, [D131]: { running: 4, model: MODEL } });
+      const warm = await selectPoolMember({ body: { model: MODEL } });
+      expect(warm.modelsByMember?.dell2).toBe(MODEL);
+
+      // Expire the 10s healthy model TTL and trigger a single transient /v1/models failure on D37.
+      vi.advanceTimersByTime(10_001);
+      const blipFetch = installFetch({ [D37]: { up: false }, [D131]: { running: 4, model: MODEL } });
+      const duringBlip = await selectPoolMember({ body: { model: MODEL } });
+      expect(duringBlip.member.name).toBe("dell2");
+      expect(duringBlip.modelsByMember?.dell2).toBe(MODEL);
+      expect(poolStats().members.find((m) => m.name === "dell2")).toMatchObject({ up: true, model: MODEL });
+
+      // Within the 2s retry TTL, D37 is NOT re-probed again.
+      vi.advanceTimersByTime(1_500);
+      const callsBefore = blipFetch.mock.calls.filter((c) => String(c[0]).startsWith(`${D37}/v1/models`)).length;
+      await selectPoolMember({ body: { model: MODEL } });
+      const callsWithinTtl = blipFetch.mock.calls.filter((c) => String(c[0]).startsWith(`${D37}/v1/models`)).length;
+      expect(callsWithinTtl).toBe(callsBefore);
+
+      // Past the 2s retry TTL (well before 10s), D37 is re-probed; a second failure marks it down with model=null.
+      vi.advanceTimersByTime(600);
+      await selectPoolMember({ body: { model: MODEL } });
+      expect(poolMemberDown(POOL_MEMBERS[0])).toBe(true);
+      expect(poolStats().members.find((m) => m.name === "dell2")).toMatchObject({ up: false, model: null });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("honors direct selectPoolMember preferredMember pinning", async () => {

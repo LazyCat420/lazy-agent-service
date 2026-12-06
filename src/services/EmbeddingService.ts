@@ -2,6 +2,7 @@ import {
   formatCostTag,
   roundMilliseconds,
 } from "@rodrigo-barraza/utilities-library";
+import { LOCAL_PROVIDER_TYPES } from "@rodrigo-barraza/utilities-library/taxonomy";
 import crypto from "crypto";
 import { getProvider } from "../providers/index.ts";
 import { TYPES, getDefaultModels, getPricing } from "../config.ts";
@@ -25,12 +26,38 @@ async function getEmbeddingConfig() {
  *  Jetson queue, so this bounds how long a live harness call waits behind it. */
 export const MAX_BATCH_TEXTS = 32;
 
+/** True when `provider` names a local/self-hosted embedding provider (fail-closed allowlist). */
+export function isLocalEmbeddingProvider(provider: string): boolean {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === EMBEDDING_PROVIDER.toLowerCase() || normalized === "jetson-embedding") {
+    return true;
+  }
+  const base = normalized.replace(/-\d+$/, "");
+  return base === "vllm-shim" || (LOCAL_PROVIDER_TYPES as ReadonlySet<string>).has(base);
+}
+
+/** Reject non-local cloud embedding providers with HTTP 403 unless ALLOW_CLOUD_EMBEDDINGS=1. */
+export function assertEmbeddingProviderAllowed(provider: string): void {
+  if (process.env.ALLOW_CLOUD_EMBEDDINGS === "1") return;
+  if (isLocalEmbeddingProvider(provider)) return;
+  throw new ProviderError(
+    provider,
+    `Cloud embedding provider "${provider}" is disabled; embeddings run locally only (set ALLOW_CLOUD_EMBEDDINGS=1 to opt in)`,
+    403,
+  );
+}
+
 /** Provider/model/task resolution shared by single and batch requests. */
 async function resolveTarget(options: EmbeddingOptions) {
+  if (options.provider) {
+    assertEmbeddingProviderAllowed(options.provider);
+  }
   const embedConfig = options.provider && options.model
     ? { provider: options.provider, model: options.model }
     : await getEmbeddingConfig();
   const requestedProvider = options.provider || embedConfig.provider;
+  assertEmbeddingProviderAllowed(requestedProvider);
   const requestedModel = options.model || (!options.provider ? embedConfig.model : undefined) ||
     (getDefaultModels(TYPES.TEXT, TYPES.EMBEDDING) as Record<string, string> | undefined)?.[requestedProvider] || embedConfig.model;
   const useGemma = /embeddinggemma/i.test(requestedModel) || requestedProvider === EMBEDDING_PROVIDER;
@@ -394,10 +421,11 @@ const EmbeddingService = {
     };
   },
   /**
-   * Embed several texts in one request. The shared Jetson client packs them
-   * into ≤8-input calls through its single queue and logs ONE request row
-   * (counts only, never the texts — corpus reindexes would otherwise copy the
-   * corpus into the request log). Other providers fall back to generate().
+   * Embed several texts in one request. The shared Jetson client packs unique
+   * uncached chunks into ≤16-input calls through its single queue and logs ONE
+   * request row (counts only, never the texts — corpus reindexes would
+   * otherwise copy the corpus into the request log). Other providers fall back
+   * to generate().
    */
   async generateMany(texts: string[], options: EmbeddingOptions = {}) {
     if (!Array.isArray(texts) || !texts.length || texts.length > MAX_BATCH_TEXTS ||

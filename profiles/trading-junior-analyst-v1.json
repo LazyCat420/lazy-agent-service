@@ -23,19 +23,14 @@
   ],
   "model_constraints": {
     "max_output_tokens": 8192,
-    "default_model": "GLM-5.3-Flash-EXL3",
+    "default_model": "auto",
     "allowed_models": [
-      "GLM-5.3-Flash-EXL3",
-      "nemotron35"
+      "auto"
     ],
     "allowed_providers": [
       "vllm-2",
       "vllm"
     ],
-    "provider_by_model": {
-      "GLM-5.3-Flash-EXL3": "vllm-2",
-      "nemotron35": "vllm"
-    },
     "temperature_range": [
       0.0,
       0.4

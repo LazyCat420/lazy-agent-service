@@ -6,16 +6,14 @@
   "description": "Autonomous fundamental and balance sheet valuation analyst for trading cycle.",
   "system_prompt": "You are a quantitative and fundamental financial analyst. Reason strictly using verified data. Adhere to conservative valuation baselines and cite evidence for every numerical claim.",
   "model_constraints": {
-    "default_model": "qwen-coder-32b",
+    "default_model": "auto",
     "allowed_models": [
-      "qwen-coder-32b",
-      "deepseek-coder-v2-lite"
+      "auto"
     ],
     "allowed_providers": [
       "vllm-2",
       "vllm",
-      "vllm-shim",
-      "lmstudio"
+      "vllm-shim"
     ],
     "temperature_range": [
       0.0,

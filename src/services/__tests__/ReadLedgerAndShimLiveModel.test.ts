@@ -170,7 +170,7 @@ describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 4
     const res = createMockExpressResponse();
     await VllmShimService.handle(
       {
-        originalUrl: "/vllm-shim/dell1/v1/chat/completions",
+        originalUrl: "/vllm-shim/dell2/v1/chat/completions",
         method: "POST",
         headers: { "content-type": "application/json" },
         body: { model: "qwen-old", stream: true, messages: [{ role: "user", content: "ping" }] },
@@ -202,7 +202,7 @@ describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 4
     const res = createMockExpressResponse();
     await VllmShimService.handle(
       {
-        originalUrl: "/vllm-shim/dell1/v1/chat/completions",
+        originalUrl: "/vllm-shim/dell2/v1/chat/completions",
         method: "POST",
         headers: { "content-type": "application/json" },
         body: { model: "Qwen3-Coder-Live", stream: false, messages: [{ role: "user", content: "ping" }] },
