@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { DynamicModelResolver } from "../../src/services/DynamicModelResolver.ts";
 import { ProfileRegistry } from "../../src/services/ProfileRegistry.ts";
-import { RunExecutionEngine } from "../../src/services/RunExecutionEngine.ts";
+import { resolveRunModelAndProvider } from "../../src/services/RunExecutionEngine.ts";
 
 describe("Dynamic Model Resolution & Role Tiering", () => {
   beforeEach(async () => {
@@ -199,9 +199,6 @@ describe("Dynamic Model Resolution & Role Tiering", () => {
   });
 
   it("resolves auto and unhosted stale default models to live /v1/models", async () => {
-    const { resolveRunModelAndProvider } = await import(
-      "../../src/services/RunExecutionEngine.ts"
-    );
     DynamicModelResolver.setMockStatuses([
       {
         instanceId: "vllm-2",
@@ -257,9 +254,6 @@ describe("Dynamic Model Resolution & Role Tiering", () => {
   });
 
   it("enforces allowed_providers policy for overrides and rejects unserved explicit models", async () => {
-    const { resolveRunModelAndProvider } = await import(
-      "../../src/services/RunExecutionEngine.ts"
-    );
     const profile = await ProfileRegistry.loadProfile("trading-strategy-chat-v1");
     expect(profile).not.toBeNull();
 
@@ -357,9 +351,6 @@ describe("Dynamic Model Resolution & Role Tiering", () => {
   });
 
   it("fails closed offline for dynamic auto and explicit requests while preserving concrete fixture defaults", async () => {
-    const { resolveRunModelAndProvider } = await import(
-      "../../src/services/RunExecutionEngine.ts"
-    );
     const profile = await ProfileRegistry.loadProfile("trading-strategy-chat-v1");
     expect(profile).not.toBeNull();
     const staleProfile = {
