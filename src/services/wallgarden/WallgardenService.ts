@@ -26,18 +26,18 @@ const MODEL_CACHE_TTL_MS = 60_000;
 // ── System Prompts ──────────────────────────────────────────
 // Shared across brainstorm/extract so the quality bar can't drift apart.
 const ANCHOR_TEST_BLOCK = `THE ANCHOR TEST — apply to EVERY topic before you emit it:
-Strip away all context and look at the phrase alone. Ask: "how many different industries could this phrase belong to?"
-- ONE field, naming a specific process/object/scene inside it -> KEEP. ("trichome degradation", "raku kiln reduction", "one man sawmill")
-- ONE field but enormous -> keep at most a few. ("chemical reactions", "plant health")
+Pair EVERY category with a specific subcategory, era, region, subgenre, instrument, or named process. Strip away all context and look at the phrase alone. Ask: "how many different industries could this phrase belong to, and would YouTube search return focused niche videos?"
+- ONE field, naming a specific subcategory/process/object/era/scene inside it -> KEEP. ("trichome degradation", "raku kiln reduction", "one man sawmill", "70s music videos", "1988 japanese city pop", "raised bed gardening")
+- Bare umbrella category or media format without a subcategory/era qualifier -> DELETE IT. ("music video", "pop music", "hip hop", "gardening", "podcast interview", "comedy performance", "tech news roundup", "110 minute video", "extended duration content")
 - ANY field — a floating abstraction that could be aviation, finance, or baking -> DELETE IT. It returns algorithmic slop on YouTube.
 
-Floating abstractions are the #1 failure. They look smart and are worthless. Banned shapes:
+Floating abstractions and bare umbrella labels are the #1 failure. Banned shapes:
 - "<abstract noun> analysis/studies/methods/techniques/systems/protocols/principles/management/theory/development/optimization/control/science"
   e.g. "hazard analysis", "validation studies", "research methodology", "product development", "recovery protocols", "quality control", "thermal processing science", "material degradation studies"
 - Wellness slop: "self care", "slow living", "chakra balancing", "mindfulness practices", "healing energy"
-- Vague temporals: "long term aging", "environmental stressors"
-- Umbrella filler words — NEVER emit a topic containing: "content", "videos", "guide", "tips", "hacks", "ideas", "basics", "101", "compilation".
-A topic must name a THING — an object, an organism, a named process, a place, a scene, a technique with a practitioner. NEVER merely the ACT OF STUDYING a thing.`;
+- Vague temporals & bare durations: "long term aging", "environmental stressors", "110 minute video", "extended duration content"
+- Bare format/genre filler with no subcategory or era: "music video", "pop music", "gaming highlight reel", "youtube gaming short", "streamer clips", "snack review", "tips", "hacks", "ideas", "basics", "101", "compilation". (Era- or scene-qualified media like "70s music videos" or "90s skate videos" IS great — always attach the era, subgenre, or scene!)
+A topic must name a SPECIFIC THING — an object, an organism, a named process, a place, an era-anchored scene, a technique with a practitioner. NEVER a bare parent category or the mere act of studying a thing.`;
 
 const BRAINSTORM_SYSTEM_PROMPT = `/no_think
 You are the discovery engine for a personal YouTube curator. Your job: figure out what this person would LOVE to watch next but would never think to search for themselves.
@@ -61,8 +61,8 @@ Your ADJACENT and EXPLORE leaps must stay recognisably the same PERSON's taste. 
 HARD RULES:
 - NEVER suggest: individual people, character names, episode titles, cast members, or channel names.
 - NEVER suggest anything in the disliked, recently-used, or failed-query lists, nor trivial rewordings of the user's existing interests.
-- NEVER suggest single generic words ("music", "gaming", "history") — too broad returns algorithmic slop.
-- Every topic: lowercase, 1-4 words, and must work as a real YouTube search query.
+- NEVER suggest single generic words or bare umbrella categories/formats ("music", "music video", "pop music", "gaming", "gardening", "history") — always pair a category with a subcategory, era, or scene ("70s music videos", "raised bed gardening").
+- Every topic: lowercase, 2-4 words (category + subcategory/era/qualifier), and must work as a real YouTube search query.
 - Output format: ONLY the raw JSON object {"topics": ["topic one", "topic two", ...]}. No markdown, no commentary, no explanations.`;
 
 const EXTRACT_SYSTEM_PROMPT = `/no_think
@@ -75,8 +75,8 @@ ${ANCHOR_TEST_BLOCK}
 
 HARD RULES:
 - NEVER emit: individual people, character names, episode titles, or channel names.
-- NEVER emit single generic words ("music", "gaming", "history").
-- Every topic: lowercase, 1-4 words, and must work as a real YouTube search query.
+- NEVER emit single generic words or bare umbrella categories/formats ("music", "music video", "pop music", "gaming", "gardening", "podcast interview", "110 minute video") — pair with an era, region, subgenre, or process ("70s music videos", "1988 japanese city pop").
+- Every topic: lowercase, 2-4 words (category + subcategory/era/qualifier), and must work as a real YouTube search query.
 - Emit topics for EVERY video you are given, keyed by its id.
 - Output format: ONLY the raw JSON object {"extractions":[{"id":"<video id>","topics":["topic one","topic two"]}]}. No markdown, no commentary.`;
 
@@ -91,7 +91,7 @@ HOW TO THINK:
    - ~60% ADJACENT: same subject, different angle, era, or format
    - ~30% LATERAL: the same underlying appeal in a neighboring domain
    - ~10% WILDCARD: a bold but taste-consistent leap they'd never search themselves
-3. NAME THE NICHE, NOT THE CATEGORY. Suggest specific YouTube subcultures, scenes, and formats a real fan would type — "cab view train rides" beats "trains".
+3. NAME THE NICHE, NOT THE CATEGORY. Always pair a category with a subcategory, era, or scene that a real fan would type — "cab view train rides" beats "trains", and "70s music videos" beats "music video".
 4. MOODS AND FORMATS ARE TOPICS TOO: "night drive pov", "process documentaries", "restoration timelapse" are excellent suggestions.
 
 THE ANCHOR TEST — apply to EVERY topic before you emit it:
@@ -102,7 +102,7 @@ A topic must name a THING — an object, an organism, a named process, a place, 
 HARD RULES:
 - NEVER suggest: individual people, character names, episode titles, cast members, or channel names.
 - NEVER suggest anything in the disliked, recently-used, or failed-query lists, nor trivial rewordings of the query itself.
-- NEVER suggest single generic words ("music", "gaming", "history").
+- NEVER suggest single generic words or bare umbrella categories/formats ("music", "music video", "pop music", "gaming", "gardening", "history").
 - Every topic: lowercase, 1-4 words, and must work as a real YouTube search query.
 - Output format: ONLY the raw JSON object {"topics": ["topic one", "topic two", ...]}. No markdown, no commentary, no explanations.`;
 
@@ -378,6 +378,131 @@ async function queryVllmBox(url: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+// ── Deterministic broad-topic specificity gate ──────────────
+// Mirrors apps/youtube/youtube-wallgarden/app/app.js isTooBroadTopic(): drops
+// bare format/duration labels ("music video", "110 minute video"), single words
+// ("gardening"), and unanchored single umbrella categories ("pop music",
+// "comedy performance") while keeping specific terms, era-paired media
+// ("70's music videos"), and 2+ paired domain families ("ambient techno",
+// "jazz piano playlist").
+const BROAD_FORMAT_WORDS = new Set([
+  "video", "videos", "music", "audio", "song", "songs", "track", "tracks",
+  "album", "albums", "mix", "mixes", "playlist", "playlists", "beat", "beats",
+  "remix", "remixes", "official", "visualizer", "live", "full", "hd", "4k",
+  "clip", "clips", "short", "shorts", "reel", "reels", "highlight", "highlights",
+  "compilation", "compilations", "content", "media", "channel", "youtube",
+  "podcast", "podcasts", "interview", "interviews", "vlog", "vlogs",
+  "stream", "streamer", "streaming", "commentary", "reaction", "reactions",
+  "review", "reviews", "tutorial", "tutorials", "guide", "guides", "tips",
+  "tricks", "hacks", "ideas", "basics", "101", "overview", "intro", "introduction",
+  "explained", "documentary", "documentaries", "film", "films", "movie", "movies",
+  "show", "shows", "series", "television", "tv", "episode", "episodes",
+  "special", "specials", "routine", "performance", "performances", "release",
+  "roundup", "coverage", "story", "stories", "news", "update", "updates",
+  "challenge", "viral", "trending", "exclusive", "anthem", "exposed",
+  "minute", "minutes", "hour", "hours", "second", "seconds", "duration",
+  "length", "extended", "long", "form", "feature", "part", "parts", "solo",
+  "discography", "record", "records", "soundtrack", "soundtracks", "theme",
+  "cover", "session", "sessions", "recording", "recordings", "demo",
+]);
+const BROAD_ERA_MEDIA_WORDS = new Set([
+  "music", "video", "videos", "film", "films", "movie", "movies",
+  "tv", "television", "song", "songs", "album", "albums", "audio", "mix", "soundtrack",
+]);
+const BROAD_GENERIC_MODS = new Set([
+  "the", "a", "an", "of", "in", "for", "with", "and", "or", "to", "on", "at", "by", "from",
+  "best", "top", "new", "old", "good", "great", "big", "small", "high", "low",
+  "modern", "classic", "real", "true", "local", "global", "world",
+  "general", "basic", "advanced", "simple", "easy", "quick", "fast", "slow", "deep",
+  "how", "why", "what", "diy", "home", "daily", "weekly", "popular", "famous",
+  "experimental", "instrumental", "indie", "alternative", "mainstream",
+  "digital", "online", "social", "public", "free", "open", "personal", "pro",
+  "techniques", "technique", "methods", "method", "skills", "skill", "style", "styles",
+  "design", "designs", "making", "make", "build", "building", "creation", "development",
+  "engineering", "science", "theory", "history", "culture", "art", "arts", "craft",
+  "industry", "market", "business", "analysis", "research", "study", "studies",
+  "management", "systems", "system", "principles", "fundamentals", "essentials",
+  "optimization", "optimizing", "processing", "maintenance", "solutions", "solution",
+  "strategy", "strategies", "patterns", "profile", "profiles", "lifestyle", "living",
+  "aesthetic", "vibes", "mood", "focus", "relaxing", "chill", "funny", "weird", "crazy",
+  "celebrity", "star", "random", "misc", "stuff", "things", "level", "stage",
+  "experience", "truth", "impact", "ratio", "comparison", "mishap", "accident",
+  "varieties", "variety", "types", "kinds", "way", "ways", "future", "past", "early",
+  "sustainable", "eco", "friendly", "minimalist", "outdoor", "indoor", "natural", "fine",
+]);
+const BROAD_UMBRELLA_FAMILY = new Map<string, string>([
+  ["pop", "pop"], ["rock", "rock"], ["rap", "hiphop"], ["hip", "hiphop"], ["hop", "hiphop"],
+  ["jazz", "jazz"], ["blues", "blues"], ["metal", "metal"], ["punk", "punk"], ["folk", "folk"],
+  ["country", "country"], ["soul", "soul"], ["funk", "funk"], ["disco", "disco"],
+  ["techno", "techno"], ["house", "house"], ["trance", "trance"], ["ambient", "ambient"],
+  ["trap", "trap"], ["electronic", "electronic"], ["edm", "electronic"], ["dance", "electronic"],
+  ["classical", "classical"], ["reggae", "reggae"], ["club", "club"],
+  ["comedy", "comedy"], ["standup", "comedy"], ["stand", "comedy"], ["up", "comedy"],
+  ["skit", "comedy"], ["humor", "comedy"], ["satire", "comedy"],
+  ["drama", "drama"], ["horror", "horror"], ["action", "action"], ["fantasy", "fantasy"],
+  ["anime", "anime"], ["animation", "animation"], ["cartoon", "animation"],
+  ["gaming", "gaming"], ["game", "gaming"], ["games", "gaming"], ["esports", "gaming"], ["hero", "gaming"],
+  ["tech", "tech"], ["technology", "tech"], ["software", "software"], ["hardware", "hardware"],
+  ["computer", "tech"], ["computers", "tech"], ["computing", "tech"],
+  ["programming", "software"], ["coding", "software"], ["code", "software"], ["developer", "software"],
+  ["ai", "ai"], ["web", "web"], ["app", "software"], ["data", "data"],
+  ["gardening", "gardening"], ["garden", "gardening"], ["plants", "plants"], ["plant", "plants"],
+  ["cooking", "cooking"], ["cook", "cooking"], ["food", "food"], ["baking", "baking"],
+  ["dining", "food"], ["snack", "food"], ["snacks", "food"], ["drink", "drink"], ["drinks", "drink"],
+  ["coffee", "coffee"], ["tea", "tea"], ["kitchen", "cooking"], ["recipe", "cooking"], ["recipes", "cooking"],
+  ["fitness", "fitness"], ["workout", "fitness"], ["health", "health"], ["wellness", "health"],
+  ["sports", "sports"], ["sport", "sports"], ["fishing", "fishing"], ["hunting", "hunting"], ["camping", "camping"],
+  ["travel", "travel"], ["fashion", "fashion"], ["beauty", "beauty"], ["makeup", "beauty"],
+  ["shopping", "shopping"], ["cars", "cars"], ["car", "cars"], ["auto", "cars"], ["automotive", "cars"],
+  ["finance", "finance"], ["investing", "finance"], ["money", "finance"], ["economy", "finance"],
+  ["stocks", "finance"], ["stock", "finance"], ["crypto", "crypto"], ["consumer", "finance"],
+  ["politics", "politics"], ["political", "politics"], ["law", "law"], ["crime", "crime"],
+  ["police", "police"], ["military", "military"], ["war", "war"],
+  ["education", "education"], ["learning", "education"], ["math", "math"], ["physics", "physics"],
+  ["chemistry", "chemistry"], ["biology", "biology"], ["nature", "nature"], ["animals", "animals"], ["space", "space"],
+  ["photography", "photography"], ["writing", "writing"], ["reading", "reading"], ["books", "books"],
+  ["painting", "painting"], ["drawing", "drawing"], ["pottery", "pottery"], ["woodworking", "woodworking"],
+  ["electronics", "electronics"], ["mechanics", "mechanics"], ["architecture", "architecture"],
+  ["aerospace", "aerospace"], ["farm", "farm"], ["equipment", "equipment"],
+  ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"],
+  ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"],
+]);
+const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
+const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
+const BROAD_HIST_ERA_RE = /^([2-9]0s|00s|10s|20s|(19|20)\d0s|19\d{2}|20[01]\d)$/;
+
+/** True when a topic lacks a specific subcategory, entity, process, or historical era qualifier. */
+export function isTooBroadTopic(phrase: string): boolean {
+  const norm = String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
+  if (!norm) return true;
+  if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
+  const rawTokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+  if (rawTokens.length <= 1) return true;
+
+  const hasEra = rawTokens.some(t => BROAD_HIST_ERA_RE.test(t));
+  const families = new Set<string>();
+  let specificCount = 0;
+  for (const t of rawTokens) {
+    if (/^\d+$/.test(t) || BROAD_ERA_TOKEN_RE.test(t)) continue;
+    if (BROAD_FORMAT_WORDS.has(t) || BROAD_GENERIC_MODS.has(t)) continue;
+    const fam = BROAD_UMBRELLA_FAMILY.get(t);
+    if (fam) {
+      families.add(fam);
+      continue;
+    }
+    if (t.length > 1) specificCount += 1;
+  }
+  if (specificCount >= 1) return false;
+  if (hasEra && (families.size >= 1 || rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t)))) return false;
+  if (families.size >= 2) return false;
+  return true;
+}
+
+/** Drop overly broad topics while preserving order. */
+export function filterSpecificTopics(topics: string[]): string[] {
+  return topics.filter(t => !isTooBroadTopic(t));
 }
 
 /** Extract topics from a prism /chat response */
@@ -896,7 +1021,7 @@ export async function brainstormTopics(ctx: BrainstormContext): Promise<Brainsto
           ],
           temperature,
         );
-        const topics = extractTopicsFromResponse(data);
+        const topics = filterSpecificTopics(extractTopicsFromResponse(data));
         if (topics.length > 0) return topics;
         throw new Error("No topics extracted from response");
       } catch (err: any) {
@@ -952,9 +1077,9 @@ You rate YouTube search topics on DOMAIN ANCHORING.
 
 Ask one question about each topic: if I showed you ONLY this phrase, with no context, how many different industries or fields could it belong to?
 
-A = ONE field, and it names a specific process, object, or scene inside it. Typing it into YouTube returns focused, expert content. ("trichome degradation", "raku kiln reduction", "one man sawmill")
-B = ONE field, but a huge one. A real subject, just broad. ("chemical reactions", "plant health", "fermentation")
-C = ANY field. A floating abstraction, a corporate/academic process word, or a wellness-slop category. Typing it into YouTube returns generic algorithmic filler. ("hazard analysis", "validation studies", "research methodology", "self care", "long term aging")
+A = ONE field, pairing category + specific subcategory/process/object/era/scene inside it. Typing it into YouTube returns focused, expert content. ("trichome degradation", "raku kiln reduction", "one man sawmill", "70s music videos")
+B = ONE field with a real sub-angle, moderately wide. ("chemical reactions", "plant health", "sourdough fermentation")
+C = ANY field, bare media format, bare duration, single generic word, OR unanchored umbrella genre/category without a subcategory or era. Typing it into YouTube returns generic algorithmic filler. ("music video", "pop music", "hip hop", "gardening", "podcast interview", "comedy performance", "110 minute video", "extended duration content", "hazard analysis", "validation studies", "research methodology", "self care", "long term aging")
 
 Rate EVERY topic you are given. Output ONLY the raw JSON object {"ratings":[{"t":"topic","tier":"A"}]}. No markdown, no commentary.`;
 
@@ -1225,7 +1350,9 @@ export async function extractVideoTopics(
           ],
           temperature,
         );
-        const extractions = extractVideoExtractionsFromResponse(data);
+        const extractions = extractVideoExtractionsFromResponse(data)
+          .map(e => ({ id: e.id, topics: filterSpecificTopics(e.topics) }))
+          .filter(e => e.topics.length > 0);
         if (extractions.length > 0) return extractions;
         throw new Error("No extractions parsed from response");
       } catch (err: any) {
@@ -1575,7 +1702,7 @@ ${ask}`;
         temperature,
       );
 
-      const topics = extractTopicsFromResponse(data);
+      const topics = filterSpecificTopics(extractTopicsFromResponse(data));
       if (topics.length > 0) {
         logger.info(`[WallgardenService] Similar topics for "${ctx.query}" returned ${topics.length} topics via ${provider}/${model}`);
         return topics;

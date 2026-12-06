@@ -6,6 +6,8 @@ import {
   extractCandidateClassificationsFromResponse,
   validateChannelTitle,
   aggregateChannelVerdict,
+  isTooBroadTopic,
+  filterSpecificTopics,
 } from "../WallgardenService.js";
 
 // Captured verbatim from Gold Spark (gemma-4-26B) when asked for 100 topics.
@@ -316,6 +318,54 @@ describe("aggregateChannelVerdict", () => {
     const { verdict, evidence } = aggregateChannelVerdict(titles, rows, "MUSIC_ARTIST");
     expect(verdict).toBe("ABSTAIN");
     expect(evidence.unsure).toBe(4);
+  });
+});
+
+describe("isTooBroadTopic / filterSpecificTopics", () => {
+  it("rejects bare format/duration labels, single words, and unanchored umbrella categories", () => {
+    const broad = [
+      "music video",
+      "pop music",
+      "hip hop",
+      "trap music video",
+      "gardening",
+      "gardening techniques",
+      "aquascape",
+      "110 minute video",
+      "extended duration content",
+      "podcast interview",
+      "comedy performance",
+      "youtube gaming short",
+      "tech news roundup",
+      "2026 comedy release",
+    ];
+    for (const p of broad) {
+      expect(isTooBroadTopic(p), `expected "${p}" to be flagged broad`).toBe(true);
+    }
+  });
+
+  it("keeps era-paired media, specific terms, paired domain families, and exempt compounds", () => {
+    const specific = [
+      "70's music videos",
+      "70s music videos",
+      "1980s music videos",
+      "1988 japanese city pop",
+      "ambient techno",
+      "jazz piano playlist",
+      "folk guitar music",
+      "horror punk theme song",
+      "raised bed gardening",
+      "terpene profiles",
+      "raku kiln reduction",
+      "high-performance computing",
+    ];
+    for (const p of specific) {
+      expect(isTooBroadTopic(p), `expected "${p}" to be kept`).toBe(false);
+    }
+    expect(filterSpecificTopics(["music video", "70's music videos", "pop music", "raku kiln reduction"])).toEqual([
+      "70's music videos",
+      "raku kiln reduction",
+    ]);
   });
 });
 
