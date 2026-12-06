@@ -1,6 +1,7 @@
 import { asyncHandler } from "@rodrigo-barraza/utilities-library/express";
 import express, { Request, Response, NextFunction } from "express";
 import { runtimeAuth } from "../middleware/RuntimeAuth.ts";
+import { watchResponseDisconnect } from "../utils/AbortController.ts";
 import { ProviderError } from "../utils/errors.ts";
 import EmbeddingService, { assertEmbeddingProviderAllowed } from "../services/EmbeddingService.ts";
 import EmbeddingCorpusService from "../services/EmbeddingCorpusService.ts";
@@ -79,7 +80,7 @@ export function buildEmbeddingContent(
 }
 
 /** EmbeddingService options shared by the single-input and batch branches. */
-function buildEmbedOptions(req: Request, body: EmbedRequestBody) {
+function buildEmbedOptions(req: Request, body: EmbedRequestBody, signal: AbortSignal) {
   return {
     provider: body.provider,
     model: body.model,
@@ -91,6 +92,7 @@ function buildEmbedOptions(req: Request, body: EmbedRequestBody) {
     source: "api",
     endpoint: "/embed",
     traceId: body.traceId || null,
+    signal,
   };
 }
 
@@ -113,6 +115,7 @@ function buildEmbedOptions(req: Request, body: EmbedRequestBody) {
 router.post(
   "/",
   asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const { controller, detach } = watchResponseDisconnect(res);
     try {
       const body: EmbedRequestBody = req.body;
       if (body.provider !== undefined && typeof body.provider !== "string") {
@@ -121,14 +124,15 @@ router.post(
       if (typeof body.provider === "string" && body.provider.length > 0) {
         assertEmbeddingProviderAllowed(body.provider);
       }
-      const options = buildEmbedOptions(req, body);
+      const options = buildEmbedOptions(req, body, controller.signal);
 
       // Text batch: one vector per input, in input order, same space as `text`.
       if (body.texts !== undefined) {
         if (body.text || body.images || body.audio || body.video || body.pdf) {
           throw new ProviderError("server", "Send either texts or a single content input, not both", 400);
         }
-        res.json(await EmbeddingService.generateMany(body.texts, options));
+        const batchResult = await EmbeddingService.generateMany(body.texts, options);
+        if (!controller.signal.aborted && !res.writableEnded) res.json(batchResult);
         return;
       }
 
@@ -141,9 +145,13 @@ router.post(
         );
       }
 
-      res.json(await EmbeddingService.generate(buildEmbeddingContent(body), options));
+      const singleResult = await EmbeddingService.generate(buildEmbeddingContent(body), options);
+      if (!controller.signal.aborted && !res.writableEnded) res.json(singleResult);
     } catch (error: unknown) {
+      if (controller.signal.aborted) return;
       next(error);
+    } finally {
+      detach();
     }
   }),
 );

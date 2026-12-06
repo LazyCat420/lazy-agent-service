@@ -22,6 +22,7 @@ import {
 } from "./VllmPool.js";
 import { type Request, type Response } from "express";
 import logger from "../../logger.js";
+import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
 
 /**
  * OpenAI-compat translation shim between prism-service and a vLLM endpoint.
@@ -1696,7 +1697,8 @@ export class VllmShimService {
               headers: { "Content-Type": req.headers["content-type"] || "application/json" },
               body: req.method !== "GET" && req.method !== "HEAD" ? JSON.stringify(body) : undefined,
               signal: upstreamAbortController.signal,
-            });
+              dispatcher: STREAMING_DISPATCHER,
+            } as RequestInit & { dispatcher: typeof STREAMING_DISPATCHER });
           } finally {
             clearTimeout(headersTimeout);
           }

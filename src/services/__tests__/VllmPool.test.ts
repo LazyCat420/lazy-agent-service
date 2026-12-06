@@ -13,6 +13,7 @@
  * The two-member suites below need BOTH members loaded, so the membership env
  * is set before this module graph is imported (vi.hoisted runs first).
  */
+import { readFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +23,7 @@ vi.hoisted(() => {
 });
 
 import { VllmShimService } from "../vllm/VllmShimService.js";
+import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
 import {
   buildPoolMembers,
   clearPoolCaches,
@@ -47,6 +49,7 @@ interface BoxSim {
   models?: string[];
   running?: number;
   waiting?: number;
+  gaugeFamily?: "tensorfold" | "sglang";
   chatFails?: boolean;
   chatHangs?: boolean;
   modelsHangs?: boolean;
@@ -126,11 +129,12 @@ function installFetch(sims: Record<string, BoxSim>) {
         return promise;
       }
       if (sim.up === false) throw new TypeError("fetch failed");
-      return new Response(
-        `tensorfold:num_requests_running ${sim.running ?? 0}\n` +
-          `tensorfold:num_requests_waiting ${sim.waiting ?? 0}\n`,
-        { status: 200, headers: { "content-type": "text/plain" } },
-      );
+      const metricsBody = sim.gaugeFamily === "sglang"
+        ? `sglang:num_running_reqs{model_name="${sim.model ?? MODEL}"} ${sim.running ?? 0}\n` +
+          `sglang:num_queue_reqs{model_name="${sim.model ?? MODEL}"} ${sim.waiting ?? 0}\n`
+        : `tensorfold:num_requests_running ${sim.running ?? 0}\n` +
+          `tensorfold:num_requests_waiting ${sim.waiting ?? 0}\n`;
+      return new Response(metricsBody, { status: 200, headers: { "content-type": "text/plain" } });
     }
     if (path.startsWith("/v1/chat/completions")) {
       if (sim.chatFails) throw new TypeError("connect ECONNREFUSED");
@@ -821,5 +825,66 @@ describe("buildPoolMembers", () => {
   it("includes gold-spark at 10.0.0.141 and dell2 at 10.0.0.37 in order", () => {
     const members = buildPoolMembers("gold-spark,dell2", {});
     expect(members.map((m) => m.ip)).toEqual(["10.0.0.141", "10.0.0.37"]);
+  });
+
+  it("includes gold-spark, dell2, and standalone dell1 in order for the 3-member compose default", () => {
+    const members = buildPoolMembers("gold-spark,dell2,dell1", {});
+    expect(members.map((m) => ({ name: m.name, ip: m.ip }))).toEqual([
+      { name: "gold-spark", ip: "10.0.0.141" },
+      { name: "dell2", ip: "10.0.0.37" },
+      { name: "dell1", ip: "10.0.0.131" },
+    ]);
+    const compose = readFileSync(new URL("../../../docker-compose.yml", import.meta.url), "utf8");
+    expect(compose).toContain("ENABLE_DELL1=${ENABLE_DELL1:-1}");
+    expect(compose).toContain("VLLM_SHIM_POOL_MEMBERS=${VLLM_SHIM_POOL_MEMBERS:-gold-spark,dell2,dell1}");
+  });
+});
+
+describe("dual standalone Qwen4 pool (dell2 + dell1)", () => {
+  const QWEN4_MODEL = "Qwen4-35B-A3B-NVFP4";
+
+  it("balances across dell2 and dell1 serving identical Qwen4 via SGLang gauges, passes STREAMING_DISPATCHER on chat, and fails over cleanly", async () => {
+    const fetchMock = installFetch({
+      [D37]: { model: QWEN4_MODEL, running: 3, waiting: 1, gaugeFamily: "sglang" },
+      [D131]: { model: QWEN4_MODEL, running: 0, waiting: 0, gaugeFamily: "sglang" },
+    });
+    const req: PoolChatRequest = {
+      originalUrl: "/vllm-shim/qwen/v1/chat/completions",
+      method: "POST",
+      headers: {},
+      body: { model: QWEN4_MODEL, messages: [{ role: "user", content: "qwen4-check" }] },
+    };
+
+    const res = await send(req);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["x-pool-box"]).toBe("10.0.0.131");
+    expect(res.output).toContain(`served by ${D131}`);
+
+    // Upstream completion fetch gets STREAMING_DISPATCHER; /v1/models and /metrics probes do not.
+    const chatCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/v1/chat/completions"));
+    expect((chatCall?.[1] as { dispatcher?: unknown } | undefined)?.dispatcher).toBe(STREAMING_DISPATCHER);
+    for (const [url, init] of fetchMock.mock.calls) {
+      if (String(url).endsWith("/v1/models") || String(url).endsWith("/metrics")) {
+        expect((init as { dispatcher?: unknown } | undefined)?.dispatcher).toBeUndefined();
+      }
+    }
+
+    // Pre-response connect error on dell1 fails over to dell2 serving identical Qwen4.
+    clearPoolCaches();
+    const failoverMock = installFetch({
+      [D37]: { model: QWEN4_MODEL, running: 2, gaugeFamily: "sglang" },
+      [D131]: { model: QWEN4_MODEL, running: 0, gaugeFamily: "sglang", chatFails: true },
+    });
+    const failoverRes = await send({
+      ...req,
+      body: { model: QWEN4_MODEL, messages: [{ role: "user", content: "qwen4-failover" }] },
+    });
+    expect(failoverRes.statusCode).toBe(200);
+    expect(failoverRes.headers["x-pool-box"]).toBe("10.0.0.37");
+    expect(
+      failoverMock.mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.endsWith("/v1/chat/completions")),
+    ).toEqual([`${D131}/v1/chat/completions`, `${D37}/v1/chat/completions`]);
   });
 });

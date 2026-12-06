@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { VllmShimService } from "../vllm/VllmShimService.js";
+import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
 
 describe("VllmShimService.translateChatTemplateKwargs", () => {
   it("mirrors enable_thinking:false onto the DeepSeek thinking key", () => {
@@ -398,5 +399,71 @@ describe("VllmShimService.sanitizeGenerationParams", () => {
     const body = { model: "GLM-5.3-Flash-EXL3", max_tokens: 4096, messages: [] };
     const sanitized = (VllmShimService as any).sanitizeGenerationParams(body);
     expect(sanitized.max_tokens).toBe(4096);
+  });
+});
+
+describe("VllmShimService upstream fetch dispatcher", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("passes STREAMING_DISPATCHER to upstream completion fetch so undici's 300s default does not preempt 900s headers timeout", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ id: "c1", choices: [{ index: 0, message: { role: "assistant", content: "ok" } }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 200,
+      headersSent: false,
+      output: "",
+      headers: {} as Record<string, string>,
+      status(code: number) { this.statusCode = code; return this; },
+      setHeader(k: string, v: string) { this.headers[k] = v; return this; },
+      flushHeaders() {},
+      write(v: unknown) { this.output += String(v); },
+      end(v?: unknown) { if (v) this.write(v); return this; },
+      json(v: unknown) { this.output = JSON.stringify(v); return this; },
+    });
+
+    await VllmShimService.handle(
+      {
+        originalUrl: "/vllm-shim/gold-spark/v1/chat/completions",
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: { model: "Qwen4-35B-A3B-NVFP4", messages: [{ role: "user", content: "hi" }] },
+      } as unknown as ExpressRequest,
+      res as unknown as ExpressResponse,
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const init = fetchMock.mock.calls[0][1] as RequestInit & { dispatcher?: unknown };
+    expect(init.dispatcher).toBe(STREAMING_DISPATCHER);
+  });
+
+  it("does not attach STREAMING_DISPATCHER to tiny /v1/models or /metrics health probes", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/metrics")) {
+        return new Response("tensorfold_health:context_length 65536\n", { status: 200 });
+      }
+      return new Response(JSON.stringify({ data: [{ id: "Qwen4-35B-A3B-NVFP4" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await VllmShimService.resolveUpstreamServedModels("http://10.0.0.91:8000");
+    await VllmShimService.resolveUpstreamActiveModel("http://10.0.0.91:8000");
+    await VllmShimService.upstreamContextLength("http://10.0.0.91:8000");
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect((init as { dispatcher?: unknown } | undefined)?.dispatcher).toBeUndefined();
+    }
   });
 });

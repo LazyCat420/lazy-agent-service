@@ -22,10 +22,12 @@ services:
       # Dell boxes (2026-11-03). vault projects.json defines
       # PROVIDER_VLLM_1..3 (jetson, gold-spark, jetson-2); these add the LAS
       # instances vllm-4 / vllm-5 pointing at the shared `/vllm-shim/qwen` pool
-      # (model IDs discovered live via `/v1/models`). `gold-spark,dell2` pools
-      # gold-spark (10.0.0.141) and dell2 (10.0.0.37, the Dell TP=2 head across
-      # dellbox1+dellbox2) while honoring `x-pool-prefer-member` for A/A calls.
-      - VLLM_SHIM_POOL_MEMBERS=${VLLM_SHIM_POOL_MEMBERS:-gold-spark,dell2}
+      # (model IDs discovered live via `/v1/models`). `dell1` is `10.0.0.131:8888`
+      # (physical dellbox2), the standalone second Qwen4 box alongside `dell2`
+      # (`10.0.0.37:8888`, physical dellbox1) and `gold-spark` (`10.0.0.141:8000`);
+      # preflight/probe skips `dell1` cleanly when running in TP=2 mode.
+      - ENABLE_DELL1=${ENABLE_DELL1:-1}
+      - VLLM_SHIM_POOL_MEMBERS=${VLLM_SHIM_POOL_MEMBERS:-gold-spark,dell2,dell1}
       - PROVIDER_VLLM_4_URL=${PROVIDER_VLLM_4_URL:-http://10.0.0.16:5591/vllm-shim/qwen}
       - PROVIDER_VLLM_4_NICKNAME=${PROVIDER_VLLM_4_NICKNAME:-Local pool A}
       - PROVIDER_VLLM_4_CONCURRENCY=${PROVIDER_VLLM_4_CONCURRENCY:-4}

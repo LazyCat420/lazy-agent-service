@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import express from "express";
 import { it, expect, vi, beforeEach, afterEach } from "vitest";
 import { clearEmbeddingCache, EMBEDDING_REVISION, embeddingSpace } from "../../src/services/EmbeddingGemma2Client.ts";
@@ -131,4 +132,58 @@ it("POST /embed keeps local calls open, refuses cloud providers with 403, and ga
   } finally {
     await served.close();
   }
+});
+
+it("POST /embed aborts unstarted micro-batches only on premature res close (not req close or completed res)", async () => {
+  const handler = (embedRouter as any).stack.find((layer: any) => layer.route?.path === "/").route.stack[0].handle;
+  const req = Object.assign(new EventEmitter(), {
+    body: { texts: Array.from({ length: 19 }, (_, i) => `route-abort-${i}`), input_type: "document" },
+    project: "trading",
+    username: "test-user",
+  });
+  const res = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    json: vi.fn(),
+  });
+  const next = vi.fn();
+
+  const sent: number[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    if (!init?.body) return health();
+    const body = JSON.parse(String(init.body));
+    sent.push(body.input.length);
+    if (sent.length === 1) {
+      // Node 16+ emits req "close" once request body is consumed — must NOT abort.
+      req.emit("close");
+      expect(init.signal?.aborted).toBe(false);
+      // Client disconnects before response ends — MUST abort remaining batches.
+      res.emit("close");
+      expect(init.signal?.aborted).toBe(true);
+    }
+    return new Response(JSON.stringify({
+      data: body.input.map((_text: string, i: number) => ({ index: i, embedding: Array(768).fill(1) })),
+    }));
+  }));
+
+  await handler(req, res, next);
+  // Batches 2 & 3 skipped; no noisy error forwarded after client disconnected.
+  expect(sent).toEqual([8]);
+  expect(res.json).not.toHaveBeenCalled();
+  expect(next).not.toHaveBeenCalled();
+
+  // Subsequent normal request succeeds and emitting res "close" after writableEnded=true does not abort.
+  const okRes = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    json: vi.fn(function (this: any) { this.writableEnded = true; this.emit("close"); }),
+  });
+  await handler(
+    Object.assign(new EventEmitter(), { body: { texts: ["after-disconnect"] }, project: "trading" }),
+    okRes,
+    next,
+  );
+  expect(okRes.json).toHaveBeenCalledTimes(1);
+  expect(sent).toEqual([8, 1]);
+  expect(okRes.listenerCount("close")).toBe(0);
 });

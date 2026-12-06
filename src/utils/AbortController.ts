@@ -27,3 +27,36 @@ export function createAbortController(
   setMaxListeners(maxListeners, controller.signal);
   return controller;
 }
+
+export interface DisconnectWatchableResponse {
+  writableEnded?: boolean;
+  destroyed?: boolean;
+  on?: (event: "close", listener: () => void) => unknown;
+  off?: (event: "close", listener: () => void) => unknown;
+  removeListener?: (event: "close", listener: () => void) => unknown;
+}
+
+/**
+ * Abort a controller when an HTTP response closes before finishing.
+ * Listens on `res` (never `req`, which emits `close` after body read on Node 16+).
+ */
+export function watchResponseDisconnect(
+  res: DisconnectWatchableResponse,
+): { controller: AbortController; detach: () => void } {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  if (res.destroyed && !res.writableEnded) {
+    controller.abort();
+  } else if (typeof res.on === "function") {
+    res.on("close", onClose);
+  }
+  return {
+    controller,
+    detach: () => {
+      if (typeof res.off === "function") res.off("close", onClose);
+      else if (typeof res.removeListener === "function") res.removeListener("close", onClose);
+    },
+  };
+}

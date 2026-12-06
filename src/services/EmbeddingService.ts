@@ -97,6 +97,7 @@ interface EmbeddingOptions {
   traceId?: string | null;
   conversationId?: string | null;
   agentConversationId?: string | null;
+  signal?: AbortSignal;
 }
 
 type EmbeddingResult = { embedding: number[]; dimensions: number };
@@ -193,6 +194,9 @@ async function runEmbeddingRequest(
   if (taskType) providerOptions.taskType = taskType;
   if (options.dimensions !== undefined) {
     providerOptions.dimensions = options.dimensions;
+  }
+  if (options.signal) {
+    providerOptions.signal = options.signal;
   }
 
   const result = await provider.generateEmbedding(
@@ -435,7 +439,14 @@ const EmbeddingService = {
     const target = await resolveTarget(options);
     if (!target.useGemma) {
       const results: { embedding: number[]; dimensions: number; provider: string; model: string; space: string }[] = [];
-      for (const text of texts) results.push(await this.generate(text, options));
+      for (const text of texts) {
+        if (options.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new DOMException("Embedding request aborted by caller", "AbortError");
+        }
+        results.push(await this.generate(text, options));
+      }
       const { dimensions, provider, model, space } = results[0];
       return { embeddings: results.map(result => result.embedding), dimensions, provider, model, space };
     }
@@ -446,7 +457,7 @@ const EmbeddingService = {
     let embeddings: number[][] | undefined;
     let errorMessage: string | null = null;
     try {
-      embeddings = await EmbeddingGemma2Client.embedMany(texts, target.taskType, dimensions);
+      embeddings = await EmbeddingGemma2Client.embedMany(texts, target.taskType, dimensions, options.signal);
       return { embeddings, dimensions, provider: target.providerName, model: target.resolvedModel, space: spaceFor(target, dimensions) };
     } catch (error: unknown) {
       errorMessage = getErrorMessage(error);

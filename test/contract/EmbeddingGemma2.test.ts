@@ -244,4 +244,101 @@ describe("shared EmbeddingGemma 2 contract", () => {
     const vector = Array(768).fill(1);
     expect(compatibleVector({ vector, space: embeddingSpace() }, embeddingSpace())).toEqual(vector);
   });
+  it("skips unstarted micro-batches when caller aborts mid-batch and keeps the queue healthy for subsequent callers", async () => {
+    const controller = new AbortController();
+    const sentBatches: string[][] = [];
+    const observedSignals: Array<AbortSignal | null | undefined> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      if (!init?.body) return health();
+      const body = JSON.parse(String(init.body));
+      sentBatches.push(body.input);
+      observedSignals.push(init.signal);
+      if (sentBatches.length === 1) {
+        // Caller disconnects while the first micro-batch is finishing.
+        controller.abort();
+        expect(init.signal?.aborted).toBe(true);
+      }
+      return new Response(JSON.stringify({
+        data: body.input.map((_text: string, index: number) => ({ index, embedding: Array(768).fill(1) })),
+      }));
+    }));
+
+    // 19 distinct short texts pack into 3 micro-batches [8, 8, 3].
+    const docs = Array.from({ length: 19 }, (_, i) => `abort-mid-${i}`);
+    const abortedJob = EmbeddingGemma2Client.embedMany(docs, "document", 768, controller.signal);
+    const nextJob = EmbeddingGemma2Client.embedMany(["survivor-doc"], "document", 768);
+
+    await expect(abortedJob).rejects.toMatchObject({ name: "AbortError" });
+    const survivor = await nextJob;
+    expect(survivor).toHaveLength(1);
+    expect(survivor[0]).toHaveLength(768);
+    // Only batch 1 of the aborted request and the survivor request were ever sent (batches 2 & 3 skipped).
+    expect(sentBatches.map(batch => batch.length)).toEqual([8, 1]);
+    expect(sentBatches[1]).toEqual(["survivor-doc"]);
+    expect(observedSignals[0]?.aborted).toBe(true);
+    expect(observedSignals[1]?.aborted).toBe(false);
+  });
+  it("rejects pre-aborted and queued-then-aborted callers with zero upstream fetches and leaves queued neighbors intact", async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(EmbeddingGemma2Client.embedMany(["never-sent"], "document", 768, preAborted.signal))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Hold job A open while job B is queued and aborted, followed by job C.
+    const gateA = Promise.withResolvers<void>();
+    const sentInputs: string[][] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      if (!init?.body) return health();
+      const body = JSON.parse(String(init.body));
+      sentInputs.push(body.input);
+      if (body.input[0] === "job-a") await gateA.promise;
+      return new Response(JSON.stringify({
+        data: body.input.map((_text: string, index: number) => ({ index, embedding: Array(768).fill(1) })),
+      }));
+    }));
+
+    const controllerB = new AbortController();
+    const jobA = EmbeddingGemma2Client.embedMany(["job-a"]);
+    const jobB = EmbeddingGemma2Client.embedMany(["job-b-1", "job-b-2"], "document", 768, controllerB.signal);
+    const jobC = EmbeddingGemma2Client.embedMany(["job-c"]);
+
+    controllerB.abort();
+    // Rejects promptly without waiting for job A to finish.
+    await expect(jobB).rejects.toMatchObject({ name: "AbortError" });
+
+    gateA.resolve();
+    expect(await jobA).toHaveLength(1);
+    expect(await jobC).toHaveLength(1);
+    expect(sentInputs).toEqual([["job-a"], ["job-c"]]);
+  });
+  it("cancels 429 retry backoff immediately when caller aborts", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const attempts = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (!init?.body) return health();
+      const body = JSON.parse(String(init.body));
+      if (body.input[0] === "backoff-abort") {
+        return new Response("", { status: 429, headers: { "Retry-After": "9" } });
+      }
+      return new Response(JSON.stringify({ data: [{ index: 0, embedding: Array(768).fill(1) }] }));
+    });
+    vi.stubGlobal("fetch", attempts);
+
+    const pAbort = EmbeddingGemma2Client.embedMany(["backoff-abort"], "document", 768, controller.signal);
+    const pNext = EmbeddingGemma2Client.embedMany(["after-backoff-abort"]);
+    await vi.waitFor(() => {
+      const postCalls = attempts.mock.calls.filter(([, init]) => Boolean(init?.body));
+      expect(postCalls).toHaveLength(1);
+    });
+    controller.abort();
+    await expect(pAbort).rejects.toMatchObject({ name: "AbortError" });
+    expect(await pNext).toHaveLength(1);
+    const postBodies = attempts.mock.calls
+      .filter(([, init]) => Boolean(init?.body))
+      .map(([, init]) => JSON.parse(String(init!.body)).input);
+    expect(postBodies).toEqual([["backoff-abort"], ["after-backoff-abort"]]);
+  });
 });

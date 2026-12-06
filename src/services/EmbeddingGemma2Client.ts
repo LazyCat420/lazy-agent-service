@@ -62,8 +62,55 @@ function addVector(target: number[], vector: number[]): void {
   for (let d = 0; d < vector.length; d++) target[d] += vector[d];
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException("Embedding request aborted by caller", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+function composeSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!signal) return timeoutSignal;
+  return typeof AbortSignal.any === "function"
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal;
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** Parse numeric delta-seconds or RFC 9110 HTTP-date Retry-After; null if invalid or > 10s. */
@@ -80,8 +127,12 @@ export function parseRetryAfterSeconds(raw: string | null, nowMs = Date.now()): 
   return delaySec <= MAX_RETRY_AFTER_SEC ? Math.max(0, delaySec) : null;
 }
 
-function isRetryableNetworkError(error: unknown): boolean {
-  return !(error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError"));
+function isRetryableNetworkError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError")) {
+    return false;
+  }
+  return !(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"));
 }
 
 function packMicroBatches<T extends { input: string }>(items: T[]): T[][] {
@@ -133,9 +184,10 @@ function taskName(task?: string): string | undefined {
   return mapping[task];
 }
 
-async function checkIdentity() {
+async function checkIdentity(signal?: AbortSignal) {
   if (Date.now() - identityCheckedAt < 60_000) return;
-  const response = await fetch(`${baseUrl().replace(/\/v1$/, "")}/health`, { signal: AbortSignal.timeout(5000) });
+  throwIfAborted(signal);
+  const response = await fetch(`${baseUrl().replace(/\/v1$/, "")}/health`, { signal: composeSignal(5000, signal) });
   if (!response.ok) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding health check failed", response.status);
   const health = await response.json() as Record<string, unknown>;
   if (health.model !== "google/embeddinggemma-2" || health.revision !== EMBEDDING_REVISION || health.dimensions !== 768) {
@@ -168,22 +220,23 @@ async function cancelRetryBody(response: Response): Promise<void> {
   }
 }
 
-async function request(inputs: string[], task: string | undefined, dimensions: number): Promise<number[][]> {
+async function request(inputs: string[], task: string | undefined, dimensions: number, signal?: AbortSignal): Promise<number[][]> {
   const body = JSON.stringify({
     model: EMBEDDING_MODEL, input: inputs, encoding_format: "float", dimensions, ...(task ? { input_type: task } : {}),
   });
   let rateLimitRetries = 0;
   let transientRetried = false;
   for (;;) {
+    throwIfAborted(signal);
     let response: Response;
     try {
       response = await fetch(`${baseUrl()}/embeddings`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(60_000), body,
+        method: "POST", headers: { "Content-Type": "application/json" }, signal: composeSignal(60_000, signal), body,
       });
     } catch (error: unknown) {
-      if (!transientRetried && isRetryableNetworkError(error)) {
+      if (!transientRetried && isRetryableNetworkError(error, signal)) {
         transientRetried = true;
-        await sleep(TRANSIENT_RETRY_DELAY_MS);
+        await sleep(TRANSIENT_RETRY_DELAY_MS, signal);
         continue;
       }
       throw error;
@@ -193,13 +246,13 @@ async function request(inputs: string[], task: string | undefined, dimensions: n
       await cancelRetryBody(response);
       if (delay === null) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding service busy", 429);
       rateLimitRetries++;
-      await sleep(delay * 1000);
+      await sleep(delay * 1000, signal);
       continue;
     }
     if ((response.status === 502 || response.status === 504) && !transientRetried) {
       await cancelRetryBody(response);
       transientRetried = true;
-      await sleep(TRANSIENT_RETRY_DELAY_MS);
+      await sleep(TRANSIENT_RETRY_DELAY_MS, signal);
       continue;
     }
     // Refusals (including 400 token limits and 503 quarantine) are never retried.
@@ -209,11 +262,13 @@ async function request(inputs: string[], task: string | undefined, dimensions: n
 }
 
 export const EmbeddingGemma2Client = {
-  async embedMany(texts: string[], task = "document", dimensions = 768): Promise<number[][]> {
+  async embedMany(texts: string[], task = "document", dimensions = 768, signal?: AbortSignal): Promise<number[][]> {
     const inputType = taskName(task);
     if (!Number.isInteger(dimensions) || dimensions < 128 || dimensions > 768) throw new ProviderError(EMBEDDING_PROVIDER, "Dimensions must be 128–768", 400);
     if (!texts.length || texts.some(text => typeof text !== "string" || !text.trim())) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding requires non-empty text", 400);
+    throwIfAborted(signal);
     const job = queue.then(async () => {
+      throwIfAborted(signal);
       const sums = texts.map(() => Array<number>(dimensions).fill(0));
       const pending = new Map<string, { input: string; key: string; owners: number[] }>();
       const now = Date.now();
@@ -229,11 +284,12 @@ export const EmbeddingGemma2Client = {
       }
       const uniqueMisses = [...pending.values()];
       if (uniqueMisses.length > 0) {
-        await checkIdentity();
+        await checkIdentity(signal);
         // Pack unique uncached chunks up to MAX_BATCH_CHUNKS / MAX_BATCH_BYTES.
         // The server remains responsible for exact tokenizer admission.
         for (const batch of packMicroBatches(uniqueMisses)) {
-          const vectors = await request(batch.map(item => item.input), inputType, dimensions);
+          throwIfAborted(signal);
+          const vectors = await request(batch.map(item => item.input), inputType, dimensions, signal);
           const storedAt = Date.now();
           batch.forEach((item, i) => {
             setCachedVector(item.key, vectors[i], storedAt);
@@ -241,14 +297,15 @@ export const EmbeddingGemma2Client = {
           });
         }
       }
+      throwIfAborted(signal);
       return sums.map(normalizeVector);
     });
     queue = job.catch(() => undefined);
-    return job;
+    return signal ? raceAbort(job, signal) : job;
   },
-  async generate(content: EmbeddingContent, task?: string, dimensions = 768) {
+  async generate(content: EmbeddingContent, task?: string, dimensions = 768, signal?: AbortSignal) {
     if (typeof content !== "string") throw new ProviderError(EMBEDDING_PROVIDER, "This embedding endpoint returns one text vector; use individual requests for multiple documents", 400);
-    const [embedding] = await this.embedMany([content], task, dimensions);
+    const [embedding] = await this.embedMany([content], task, dimensions, signal);
     return { embedding, dimensions };
   },
 };

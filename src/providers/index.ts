@@ -10,7 +10,7 @@ import { PROVIDERS } from "../constants.ts";
 // Static cloud providers — local providers are resolved via instance registry
 const providers: Record<string, Provider> = {
   [EMBEDDING_PROVIDER]: { generateEmbedding: async (content, _model, options = {}) =>
-    EmbeddingGemma2Client.generate(content, options.taskType, options.dimensions) } as Provider,
+    EmbeddingGemma2Client.generate(content, options.taskType, options.dimensions, options.signal) } as Provider,
   [PROVIDERS.OPENAI]: openaiProvider as unknown as Provider,
   [PROVIDERS.ANTHROPIC]: anthropicProvider as Provider,
   [PROVIDERS.GOOGLE]: googleProvider as Provider,

@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { it, expect, vi, beforeEach } from "vitest";
 import { ProviderError } from "../../src/utils/errors.ts";
 
@@ -53,4 +54,36 @@ it("maps a quarantined or busy embedder to the matching status", async () => {
   expect(await call({ input: "x" })).toMatchObject({ status: 503, body: { error: { type: "server_error" } } });
   fixture.generateMany.mockRejectedValueOnce(new ProviderError("jetson-embedding", "Embedding service busy", 429));
   expect(await call({ input: "x" })).toMatchObject({ status: 429, body: { error: { type: "rate_limit_error" } } });
+});
+
+it("aborts the forwarded signal on premature res close while ignoring req close and post-end close", async () => {
+  let capturedSignal: AbortSignal | undefined;
+  const gate = Promise.withResolvers<void>();
+  fixture.generateMany.mockImplementationOnce(async (_texts: string[], options: { signal?: AbortSignal }) => {
+    capturedSignal = options.signal;
+    await gate.promise;
+    throw new DOMException("aborted", "AbortError");
+  });
+
+  const req = Object.assign(new EventEmitter(), { body: { input: ["a", "b"] } });
+  const res = Object.assign(new EventEmitter(), {
+    writableEnded: false,
+    destroyed: false,
+    status: vi.fn().mockReturnThis(),
+    json: vi.fn(),
+  });
+  const pending = handler(req, res, vi.fn());
+  await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+
+  req.emit("close");
+  expect(capturedSignal?.aborted).toBe(false);
+
+  res.emit("close");
+  expect(capturedSignal?.aborted).toBe(true);
+
+  gate.resolve();
+  await pending;
+  expect(res.status).not.toHaveBeenCalled();
+  expect(res.json).not.toHaveBeenCalled();
+  expect(res.listenerCount("close")).toBe(0);
 });
