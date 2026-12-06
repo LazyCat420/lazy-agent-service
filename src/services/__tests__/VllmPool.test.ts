@@ -235,6 +235,15 @@ describe("parsePoolGauges", () => {
     expect(parsePoolGauges(text)).toEqual({ running: 3, waiting: 0 });
   });
 
+  it("reads SGLang running and queue gauges while ignoring unrelated queue metrics", () => {
+    const text = [
+      'sglang:num_running_reqs{engine_type="unified",model_name="Qwen4-35B-A3B-NVFP4"} 2.0',
+      'sglang:num_queue_reqs{engine_type="unified",model_name="Qwen4-35B-A3B-NVFP4"} 1.0',
+      'sglang:num_grammar_queue_reqs{engine_type="unified",model_name="Qwen4-35B-A3B-NVFP4"} 7.0',
+    ].join("\n");
+    expect(parsePoolGauges(text)).toEqual({ running: 2, waiting: 1 });
+  });
+
   it("reports zero when the gauges are absent", () => {
     expect(parsePoolGauges("# nothing here")).toEqual({ running: 0, waiting: 0 });
   });

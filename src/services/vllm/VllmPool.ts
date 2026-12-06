@@ -187,8 +187,9 @@ export function poolAffinityKeys(): string[] {
 /**
  * Sum a Prometheus gauge family out of a `/metrics` body.
  *
- * The Dells expose `tensorfold:num_requests_running` / `..._waiting` (the
- * `vllm:` spellings are accepted too — same engine, different build). All
+ * Accepts TensorFold (`tensorfold:num_requests_running` / `..._waiting`),
+ * vLLM (`vllm:num_requests_running` / `..._waiting`), and SGLang
+ * (`sglang:num_running_reqs` / `sglang:num_queue_reqs`). All
  * label sets of the first matching family are summed, so a per-model split
  * still reports the box's true load. Exported for unit tests.
  */
@@ -211,8 +212,10 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
     return null;
   };
   return {
-    running: family(["tensorfold:num_requests_running", "vllm:num_requests_running"]) ?? 0,
-    waiting: family(["tensorfold:num_requests_waiting", "vllm:num_requests_waiting"]) ?? 0,
+    running:
+      family(["tensorfold:num_requests_running", "vllm:num_requests_running", "sglang:num_running_reqs"]) ?? 0,
+    waiting:
+      family(["tensorfold:num_requests_waiting", "vllm:num_requests_waiting", "sglang:num_queue_reqs"]) ?? 0,
   };
 }
 
