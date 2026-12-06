@@ -23,8 +23,9 @@ export interface ThinkTagParserOptions {
   /**
    * Max leading characters held before the first `<think>` / `</think>` tag so
    * multi-chunk prompt-prefilled orphan `…</think>` reasoning is classified as
-   * `thinking` instead of leaking as `text`. Set `0` to stream tagless prefixes
-   * immediately. Defaults to 16_384.
+   * `thinking` instead of leaking as `text`. Defaults to `0` (stream tagless
+   * SSE prefixes immediately without stalling TTFT or mid-stream cancel); pass
+   * a positive bound (e.g. `16_384`) to enable bounded probe buffering.
    */
   orphanThinkProbeChars?: number;
 }
