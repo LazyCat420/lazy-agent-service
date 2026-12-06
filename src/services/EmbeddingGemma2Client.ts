@@ -155,6 +155,15 @@ async function parseEmbeddingResponse(response: Response, expectedCount: number,
   });
 }
 
+async function cancelRetryBody(response: Response): Promise<void> {
+  if (!response.body) return;
+  try {
+    await response.body.cancel();
+  } catch (error: unknown) {
+    console.debug("[EmbeddingGemma2Client] retry response body cancel failed:", error instanceof Error ? error.message : String(error));
+  }
+}
+
 async function request(inputs: string[], task: string | undefined, dimensions: number): Promise<number[][]> {
   const body = JSON.stringify({
     model: EMBEDDING_MODEL, input: inputs, encoding_format: "float", dimensions, ...(task ? { input_type: task } : {}),
@@ -177,14 +186,14 @@ async function request(inputs: string[], task: string | undefined, dimensions: n
     }
     if (response.status === 429 && rateLimitRetries < RATE_LIMIT_MAX_RETRIES) {
       const delay = parseRetryAfterSeconds(response.headers.get("Retry-After"));
-      void response.body?.cancel().catch(() => undefined);
+      await cancelRetryBody(response);
       if (delay === null) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding service busy", 429);
       rateLimitRetries++;
       await sleep(delay * 1000);
       continue;
     }
     if ((response.status === 502 || response.status === 504) && !transientRetried) {
-      void response.body?.cancel().catch(() => undefined);
+      await cancelRetryBody(response);
       transientRetried = true;
       await sleep(TRANSIENT_RETRY_DELAY_MS);
       continue;
