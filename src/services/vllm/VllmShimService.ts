@@ -1000,10 +1000,7 @@ export class VllmShimService {
       const response = await fetch(`${upstreamUrl}/v1/models`, {
         signal: AbortSignal.timeout(3000),
       });
-      if (!response.ok) {
-        logger.warn(`[VllmShim] Pool /v1/models probe failed for ${member.name}: HTTP ${response.status}`);
-        return null;
-      }
+      if (!response.ok) return null;
       const data = (await response.json()) as Record<string, any>;
       const filtered = this.filterModels(data);
       const candidates: string[] = (((filtered as Record<string, any>).data || (filtered as Record<string, any>).models || []) as Array<Record<string, any>>)
@@ -1014,9 +1011,7 @@ export class VllmShimService {
         (m: string) => !/embed/i.test(m) && !this.NON_LLM_MODELS.has(m.toLowerCase()),
       );
       return genModel || null;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logger.warn(`[VllmShim] Pool /v1/models probe error for ${member.name}: ${msg}`);
+    } catch {
       return null;
     }
   }
