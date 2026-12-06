@@ -132,8 +132,8 @@ function installFetch(sims: Record<string, BoxSim>) {
       const metricsBody = sim.gaugeFamily === "sglang"
         ? `sglang:num_running_reqs{model_name="${sim.model ?? MODEL}"} ${sim.running ?? 0}\n` +
           `sglang:num_queue_reqs{model_name="${sim.model ?? MODEL}"} ${sim.waiting ?? 0}\n`
-        : `tensorfold:num_requests_running ${sim.running ?? 0}\n` +
-          `tensorfold:num_requests_waiting ${sim.waiting ?? 0}\n`;
+        : `tensorfold:requests_running ${sim.running ?? 0}\n` +
+          `tensorfold:requests_waiting ${sim.waiting ?? 0}\n`;
       return new Response(metricsBody, { status: 200, headers: { "content-type": "text/plain" } });
     }
     if (path.startsWith("/v1/chat/completions")) {

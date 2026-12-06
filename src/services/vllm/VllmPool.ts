@@ -187,7 +187,8 @@ export function poolAffinityKeys(): string[] {
 /**
  * Sum a Prometheus gauge family out of a `/metrics` body.
  *
- * Accepts TensorFold (`tensorfold:num_requests_running` / `..._waiting`),
+ * Accepts TensorFold (`tensorfold:requests_running` / `..._waiting`, the names
+ * the live engine exports, plus the legacy `tensorfold:num_requests_*` alias),
  * vLLM (`vllm:num_requests_running` / `..._waiting`), and SGLang
  * (`sglang:num_running_reqs` / `sglang:num_queue_reqs`). All
  * label sets of the first matching family are summed, so a per-model split

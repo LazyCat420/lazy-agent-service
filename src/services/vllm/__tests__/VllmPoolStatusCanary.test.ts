@@ -93,8 +93,8 @@ function stubUpstreamFetch(specs: Record<string, UpstreamMockSpec>) {
     if (path.startsWith("/metrics")) {
       if (spec.up === false) throw new TypeError("ECONNREFUSED");
       return new Response(
-        `tensorfold:num_requests_running ${spec.running ?? 0}\n` +
-          `tensorfold:num_requests_waiting ${spec.waiting ?? 0}\n`,
+        `tensorfold:requests_running ${spec.running ?? 0}\n` +
+          `tensorfold:requests_waiting ${spec.waiting ?? 0}\n`,
         { status: 200, headers: { "content-type": "text/plain" } },
       );
     }
