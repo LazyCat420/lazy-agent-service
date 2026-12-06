@@ -19,7 +19,7 @@ const TESTS_CLAIM_RE =
 const DEPLOY_SUBJECT =
   "(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|site|docs|release|build|image|package|version|fix|patch|update|changes?|code|branch|hotfix|bot|pipeline)";
 const DEPLOY_TARGET =
-  "(?:prod(?:uction)?|staging|dev(?:elopment)?|nas|synology|docker|live|cluster|server|the\\s+(?:nas|server|cluster|cloud|host|container))";
+  "(?:prod(?:uction)?|staging|dev(?:elopment)?|nas|synology|docker|live\\s+(?:env(?:ironment)?|server|cluster|site|prod(?:uction)?)|cluster|server|the\\s+(?:nas|server|cluster|cloud|host|container))";
 const FINANCIAL_DEPLOY_NOUN =
   "(?:capital|cash|funds|fund|liquidity|credit|assets?|equity|debt|portfolio|reserves?|proceeds|treasuries|bonds?)";
 const DEPLOY_CLAIM_RE = new RegExp(

@@ -386,6 +386,7 @@ describe("DeterministicVerifiers.verifyCompletionClaim tightening & vacuous-pass
     "Capital deployment succeeded in lifting return on equity.",
     "Cash was deployed successfully into short-term Treasuries.",
     "Capital was deployed live across short-duration bonds.",
+    "Cash was deployed to live cattle futures.",
     "Reserves deployment succeeded in stabilizing yield.",
     "We compiled a report summarizing Q4 guidance.",
   ])("does not falsely trigger on financial/trading prose: %s", (prose) => {
