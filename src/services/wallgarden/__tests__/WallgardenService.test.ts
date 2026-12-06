@@ -338,6 +338,10 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "youtube gaming short",
       "tech news roundup",
       "2026 comedy release",
+      "2024 gardening",
+      "2015 gardening",
+      "2020 pop music",
+      "2018 tech news",
     ];
     for (const p of broad) {
       expect(isTooBroadTopic(p), `expected "${p}" to be flagged broad`).toBe(true);
@@ -358,6 +362,9 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "terpene profiles",
       "raku kiln reduction",
       "high-performance computing",
+      "café acoustic jazz",
+      "渡辺香津美 ライブ",
+      "シティポップ",
     ];
     for (const p of specific) {
       expect(isTooBroadTopic(p), `expected "${p}" to be kept`).toBe(false);

@@ -469,35 +469,51 @@ const BROAD_UMBRELLA_FAMILY = new Map<string, string>([
   ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"],
   ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"],
 ]);
+const BROAD_ERA_FAMILIES = new Set([
+  "pop", "rock", "hiphop", "jazz", "blues", "metal", "punk", "folk",
+  "country", "soul", "funk", "disco", "techno", "house", "trance", "ambient",
+  "trap", "electronic", "classical", "reggae", "club", "comedy", "drama",
+  "horror", "action", "fantasy", "anime", "animation", "gaming", "fashion", "cars",
+]);
 const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
 const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
-const BROAD_HIST_ERA_RE = /^([2-9]0s|00s|10s|20s|(19|20)\d0s|19\d{2}|20[01]\d)$/;
+const BROAD_DECADE_RE = /^([2-9]0s|00s|10s|(19\d0|20[01]0)s)$/;
+const BROAD_HIST_YEAR_RE = /^(19\d{2}|20[01]\d)$/;
+const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
-/** True when a topic lacks a specific subcategory, entity, process, or historical era qualifier. */
-export function isTooBroadTopic(phrase: string): boolean {
-  const norm = String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
-  if (!norm) return true;
-  if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
-  const rawTokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
-  if (rawTokens.length <= 1) return true;
-
-  const hasEra = rawTokens.some(t => BROAD_HIST_ERA_RE.test(t));
+function classifyTopicTokens(rawTokens: string[]): { families: Set<string>; specificCount: number } {
   const families = new Set<string>();
   let specificCount = 0;
   for (const t of rawTokens) {
     if (/^\d+$/.test(t) || BROAD_ERA_TOKEN_RE.test(t)) continue;
     if (BROAD_FORMAT_WORDS.has(t) || BROAD_GENERIC_MODS.has(t)) continue;
     const fam = BROAD_UMBRELLA_FAMILY.get(t);
-    if (fam) {
-      families.add(fam);
-      continue;
-    }
-    if (t.length > 1) specificCount += 1;
+    if (fam) families.add(fam);
+    else if (t.length > 1) specificCount += 1;
   }
-  if (specificCount >= 1) return false;
-  if (hasEra && (families.size >= 1 || rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t)))) return false;
-  if (families.size >= 2) return false;
-  return true;
+  return { families, specificCount };
+}
+
+function hasValidEraQualifier(rawTokens: string[], families: Set<string>): boolean {
+  const hasEraMedia = rawTokens.some(t => BROAD_ERA_MEDIA_WORDS.has(t));
+  if (rawTokens.some(t => BROAD_DECADE_RE.test(t))) {
+    return hasEraMedia || Array.from(families).some(f => BROAD_ERA_FAMILIES.has(f));
+  }
+  return hasEraMedia && rawTokens.some(t => BROAD_HIST_YEAR_RE.test(t));
+}
+
+/** True when a topic lacks a specific subcategory, entity, process, or valid era qualifier. */
+export function isTooBroadTopic(phrase: string): boolean {
+  const norm = String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
+  if (!norm) return true;
+  if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
+  if (BROAD_CJK_RE.test(norm) && norm.replace(/\s+/g, "").length >= 2) return false;
+  const rawTokens = norm.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  if (rawTokens.length <= 1) return true;
+
+  const { families, specificCount } = classifyTopicTokens(rawTokens);
+  if (specificCount >= 1 || families.size >= 2) return false;
+  return !hasValidEraQualifier(rawTokens, families);
 }
 
 /** Drop overly broad topics while preserving order. */
