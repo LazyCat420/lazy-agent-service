@@ -98,8 +98,17 @@ export class HarnessInstrumenter {
     };
 
     const complete = (status: AgentRunManifest["status"], stopReason?: string) => {
-      const isOk = status === "completed";
-      const finishedSpan = rootSpan.end(isOk ? "OK" : "ERROR", stopReason);
+      let finishedSpan: SpanData;
+      if (status === "cancelled") {
+        rootSpan.setAttributes({
+          cancelled: true,
+          cancel_category: "CLIENT",
+        });
+        finishedSpan = rootSpan.end("UNSET", stopReason);
+      } else {
+        const isOk = status === "completed";
+        finishedSpan = rootSpan.end(isOk ? "OK" : "ERROR", stopReason);
+      }
       runManifest.end_time = new Date().toISOString();
       runManifest.status = status;
       runManifest.stop_reason = stopReason;
@@ -133,6 +142,7 @@ export class HarnessInstrumenter {
       const exporter = TraceExporter.getGlobalInstance();
       exporter.enqueueSpan(finishedSpan);
       exporter.enqueueRun(runManifest);
+      RunEvidenceStore.getGlobalInstance().clear(runId);
     };
 
     return { runManifest, rootSpan, complete };

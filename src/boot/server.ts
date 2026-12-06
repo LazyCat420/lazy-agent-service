@@ -12,6 +12,7 @@ import MongoWrapper from "../wrappers/MongoWrapper.ts";
 import { getInstancesByType } from "../providers/instance-registry.ts";
 import { MONGO_DB_NAME } from "../../config.ts";
 import { createHealthProbe, type HealthProbe } from "./healthProbe.ts";
+import { TraceExporter } from "../platform/trace/TraceExporter.ts";
 
 // Routes
 import chatRouter from "../routes/ChatRoutes.ts";
@@ -174,10 +175,18 @@ export function installHealthRoutes(app: Express, probeOverride?: HealthProbe): 
       // responses each Dell pool member answered since boot, running/waiting
       // are the gauges the pool routes on, and a down member promotes
       // ok -> degraded.
+      const exporterMetrics = TraceExporter.getGlobalInstance().getMetrics();
       res.status(report.httpStatus).json({
         status,
         checks: report.checks,
         pool,
+        telemetry_exporter: {
+          queue_depth_spans: exporterMetrics.queue_depth_spans,
+          queue_depth_runs: exporterMetrics.queue_depth_runs,
+          overflow_drops: exporterMetrics.overflow_drops,
+          export_failures: exporterMetrics.export_failures,
+          rejected_batches: exporterMetrics.rejected_batches,
+        },
       });
     } catch (error) {
       next(error);

@@ -22,6 +22,9 @@ let baseUrl = "";
 let readUrlBody: Record<string, unknown> = {};
 let scrapeBody: Record<string, unknown> = {};
 let scrapeCalls = 0;
+let musicStatus = 200;
+let musicBody: Record<string, unknown> = {};
+let musicRequests: string[] = [];
 
 // One server playing tools-api (/tools/read_url) and scraper-service (/scrape),
 // as ReadUrlFailures.test.ts does.
@@ -50,9 +53,16 @@ beforeAll(async () => {
       res.end(JSON.stringify(scrapeBody));
       return;
     }
-    if (url.startsWith("/tools/get_music")) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "MusicBrainz API error 503: service unavailable" }));
+    if (url.startsWith("/knowledge/music/")) {
+      musicRequests.push(url);
+      res.writeHead(musicStatus, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(musicBody));
+      return;
+    }
+    if (url.startsWith("/tools/get_music") || url.startsWith("/knowledge/music?")) {
+      musicRequests.push(`LEGACY:${url}`);
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Route not found" }));
       return;
     }
     res.writeHead(404);
@@ -107,14 +117,106 @@ describe("read_url misrouted to the Twitter fetcher", () => {
   });
 });
 
-describe("get_music failure guidance", () => {
+describe("get_music direct sub-route wrapper and failure guidance", () => {
+  const validMbid = "f22942a1-6f70-4f48-866e-238cb2308fbd";
+
   it("a MusicBrainz 503 comes back with actionable guidance, not a bare status", async () => {
+    musicRequests = [];
+    musicStatus = 200;
+    musicBody = { error: "MusicBrainz API error 503: service unavailable" };
     const result = (await orchestrator.default.executeTool("get_music", {
       action: "search_artists", q: "aphex twin",
     }, {})) as Record<string, unknown>;
+    expect(musicRequests).toHaveLength(1);
+    expect(musicRequests[0]).toMatch(/^\/knowledge\/music\/artists\/search\?/);
     expect(result.error).toContain("MusicBrainz API error 503");
     expect(result.error).toContain("rate-limited or temporarily overloaded");
     expect(result.error).toContain("retry once");
+  });
+
+  it("formats 400 and 404 MusicBrainz errors returned with HTTP 500 JSON bodies", async () => {
+    for (const code of ["400", "404"]) {
+      musicRequests = [];
+      musicStatus = 500;
+      musicBody = { error: `MusicBrainz API error ${code}: bad request or missing` };
+      const result = (await orchestrator.default.executeTool("get_music", {
+        action: "artist", mbid: validMbid,
+      }, {})) as Record<string, unknown>;
+      expect(result.error).toContain(`MusicBrainz API error ${code}`);
+      expect(result.error).toContain("MusicBrainz rejected the query arguments");
+    }
+  });
+
+  it("dispatches all 5 actions directly to /knowledge/music/... sub-routes with URL encoding", async () => {
+    musicStatus = 200;
+    musicBody = { ok: true };
+    musicRequests = [];
+
+    await orchestrator.default.executeTool("get_music", {
+      action: "search_artists", q: "AC/DC & Friends", limit: 5,
+    }, {});
+    await orchestrator.default.executeTool("get_music", {
+      action: "artist", mbid: validMbid,
+    }, {});
+    await orchestrator.default.executeTool("get_music", {
+      action: "search_albums", q: "Selected Ambient Works #2", artist: "Aphex Twin", limit: 3,
+    }, {});
+    await orchestrator.default.executeTool("get_music", {
+      action: "album", mbid: validMbid,
+    }, {});
+    await orchestrator.default.executeTool("get_music", {
+      action: "search_tracks", q: "Xtal?", artist: "Aphex & Co", limit: 7,
+    }, {});
+
+    expect(musicRequests).toHaveLength(5);
+    const parsed = musicRequests.map((u) => new URL(u, "http://127.0.0.1"));
+    expect(parsed[0].pathname).toBe("/knowledge/music/artists/search");
+    expect(parsed[0].searchParams.get("q")).toBe("AC/DC & Friends");
+    expect(parsed[0].searchParams.get("limit")).toBe("5");
+
+    expect(parsed[1].pathname).toBe(`/knowledge/music/artists/${validMbid}`);
+
+    expect(parsed[2].pathname).toBe("/knowledge/music/albums/search");
+    expect(parsed[2].searchParams.get("q")).toBe("Selected Ambient Works #2");
+    expect(parsed[2].searchParams.get("artist")).toBe("Aphex Twin");
+    expect(parsed[2].searchParams.get("limit")).toBe("3");
+
+    expect(parsed[3].pathname).toBe(`/knowledge/music/albums/${validMbid}`);
+
+    expect(parsed[4].pathname).toBe("/knowledge/music/tracks/search");
+    expect(parsed[4].searchParams.get("q")).toBe("Xtal?");
+    expect(parsed[4].searchParams.get("artist")).toBe("Aphex & Co");
+    expect(parsed[4].searchParams.get("limit")).toBe("7");
+    expect(musicRequests.every((u) => !u.startsWith("LEGACY:"))).toBe(true);
+  });
+
+  it("rejects invalid/missing action, missing q, and invalid MBIDs (including slashes) without calling tools-service", async () => {
+    musicRequests = [];
+
+    const badAction = (await orchestrator.default.executeTool("get_music", {
+      action: "unknown_action",
+    }, {})) as Record<string, unknown>;
+    expect(badAction.error).toContain("search_artists");
+    expect(badAction.error).toContain("search_tracks");
+
+    const missingAction = (await orchestrator.default.executeTool("get_music", {}, {})) as Record<string, unknown>;
+    expect(missingAction.error).toContain("valid 'action'");
+
+    for (const action of ["search_artists", "search_albums", "search_tracks"]) {
+      const missingQ = (await orchestrator.default.executeTool("get_music", {
+        action, q: "   ",
+      }, {})) as Record<string, unknown>;
+      expect(missingQ.error).toContain("'q'");
+    }
+
+    for (const badMbid of ["", "not-a-uuid", "../artists/search", `foo/${validMbid}`, `https://musicbrainz.org/artist/${validMbid}`]) {
+      const badArtist = (await orchestrator.default.executeTool("get_music", {
+        action: "artist", mbid: badMbid,
+      }, {})) as Record<string, unknown>;
+      expect(badArtist.error).toContain("bare UUID");
+    }
+
+    expect(musicRequests).toHaveLength(0);
   });
 });
 

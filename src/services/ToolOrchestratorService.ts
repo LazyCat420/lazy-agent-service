@@ -721,6 +721,86 @@ async function executeToolGeneric(
   return fetchJson(url, contextHeaders, context.signal);
 }
 
+const MUSIC_VALID_ACTIONS = [
+  "search_artists",
+  "artist",
+  "search_albums",
+  "album",
+  "search_tracks",
+] as const;
+
+const MUSIC_SEARCH_PATHS: Record<
+  "search_artists" | "search_albums" | "search_tracks",
+  string
+> = {
+  search_artists: "/knowledge/music/artists/search",
+  search_albums: "/knowledge/music/albums/search",
+  search_tracks: "/knowledge/music/tracks/search",
+};
+
+const MUSIC_MBID_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function buildGetMusicLookupUrl(
+  base: string,
+  action: "artist" | "album",
+  rawMbid: unknown,
+): { url: string } | { error: string } {
+  const mbid = typeof rawMbid === "string" ? rawMbid.trim() : "";
+  if (!MUSIC_MBID_UUID_RE.test(mbid)) {
+    return {
+      error: `get_music action '${action}' requires 'mbid' as a bare UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx); received ${mbid ? JSON.stringify(mbid) : "empty value"}.`,
+    };
+  }
+  const resource = action === "artist" ? "artists" : "albums";
+  return { url: `${base}/knowledge/music/${resource}/${encodeURIComponent(mbid)}` };
+}
+
+function buildGetMusicSearchUrl(
+  base: string,
+  action: "search_artists" | "search_albums" | "search_tracks",
+  args: Record<string, unknown>,
+): { url: string } | { error: string } {
+  const q = typeof args.q === "string" ? args.q.trim() : "";
+  if (!q) {
+    return {
+      error: `get_music action '${action}' requires a non-empty 'q' query parameter.`,
+    };
+  }
+  const params = new URLSearchParams({ q });
+  const artist = typeof args.artist === "string" ? args.artist.trim() : "";
+  if (action !== "search_artists" && artist) {
+    params.set("artist", artist);
+  }
+  const limit = args.limit === undefined || args.limit === null ? "" : String(args.limit).trim();
+  if (limit) {
+    params.set("limit", limit);
+  }
+  return { url: `${base}${MUSIC_SEARCH_PATHS[action]}?${params.toString()}` };
+}
+
+function buildGetMusicSubRouteUrl(
+  args: Record<string, unknown>,
+): { url: string } | { error: string } {
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  const base = String(TOOLS_SERVICE_URL).replace(/\/+$/, "");
+
+  if (action === "artist" || action === "album") {
+    return buildGetMusicLookupUrl(base, action, args.mbid);
+  }
+  if (
+    action === "search_artists" ||
+    action === "search_albums" ||
+    action === "search_tracks"
+  ) {
+    return buildGetMusicSearchUrl(base, action, args);
+  }
+
+  return {
+    error: `get_music requires a valid 'action' (${MUSIC_VALID_ACTIONS.join(", ")}); received ${action ? JSON.stringify(action) : "empty value"}.`,
+  };
+}
+
 /**
  * Build X-context headers from the caller context object.
  * These are consumed by tools-api's ToolCallLoggerMiddleware.
@@ -1902,17 +1982,31 @@ export default class ToolOrchestratorService {
   }
 
   /**
-   * `get_music`, forwarded to tools-service (MusicBrainz via
-   * tools-service/src/fetchers/knowledge/MusicBrainzFetcher.ts) with the
-   * failure made actionable: MusicBrainz rate-limits (~1 request/second) and
-   * answers 503 under load, so its `MusicBrainz API error <status>` failures
-   * say what to do instead of leaving the model to blind-retry.
+   * `get_music`, routed directly to tools-service's MusicBrainz sub-routes
+   * (`/knowledge/music/...`) instead of `/knowledge/music?action=...` whose
+   * `dispatchToRoute` masks Express 5 `next(err)` failures as 404 "Route not
+   * found" (tools-service is read-only for us). Validates `action`, bare UUID
+   * `mbid`, and non-empty `q` locally, and turns `MusicBrainz API error <code>`
+   * responses into actionable guidance.
    */
   static async executeGetMusic(
     args: Record<string, unknown> = {},
     context: ToolExecutionContext = {},
   ) {
-    const result = (await executeToolGeneric("get_music", args, context)) as Record<string, unknown>;
+    const resolvedArgs = resolveRemappedArgs("get_music", args);
+    const built = buildGetMusicSubRouteUrl(resolvedArgs);
+    if ("error" in built) {
+      return { error: built.error };
+    }
+    const rawResult = await fetchJson(
+      built.url,
+      buildContextHeaders(context),
+      context.signal,
+    );
+    if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) {
+      return rawResult;
+    }
+    const result = rawResult as Record<string, unknown>;
     const errorText = typeof result.error === "string" ? result.error : "";
     if (!errorText) return result;
     const status = /^MusicBrainz API error (\d{3})/.exec(errorText)?.[1];

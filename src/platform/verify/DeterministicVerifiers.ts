@@ -7,6 +7,46 @@ export interface VerifierResult {
   verifier_name: string;
   reason?: string;
   evidence_refs: string[];
+  matched_claim?: boolean;
+}
+
+export interface CompletionClaimOptions {
+  hasToolsAvailable?: boolean;
+}
+
+const TESTS_CLAIM_RE =
+  /\btests?(\s+\w+)?\s+(?:passed|succeeded|green|ok|passing)\b|\btests?\s+pass\b/i;
+const DEPLOY_CLAIM_RE =
+  /(?<!\b(?:capital|cash|funds|fund|liquidity|credit|asset|equity|debt|portfolio)\s+)\bdeployment\s+(?:succeeded|passed|completed?|finished|successful|verified|is\s+(?:live|complete|done|healthy|up|running))\b|\bdeployed\s+(?:successfully|live|to\s+(?:prod(?:uction)?|staging|dev(?:elopment)?|nas|synology|docker|live|cluster|server|the\s+(?:nas|server|cluster|cloud|host|container))|(?:the\s+|a\s+new\s+|updated\s+)?(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|site|docs|release|build|image|package|version|fix|patch|update|changes?|code|branch|hotfix|bot|pipeline))\b|\b(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|release|build|image|package|fix|patch|update|changes?|code|hotfix)\s+(?:has\s+been|was|is|are|were)\s+deployed\b|\bnpm\s+run\s+deploy\s+(?:succeeded|passed|completed?|finished)\b/i;
+const BUILD_CLAIM_RE =
+  /\bbuild\s+(?:succeeded|passed|passing|green|ok|finished|completed?|clean(?:ly)?|verified|with\s+no\s+errors|without\s+errors)\b|\bbuild\s+(?:is|was)\s+(?:green|passing|clean|successful|completed?)\b|\bbuilt\s+(?:the\s+(?:project|app|application|package|service|container|image|binary|bundle|client|server|frontend|backend|crate|workspace|site|docs|documentation|dist|release|exe|executable|artifacts?)|cleanly|successfully)\b|\bcompiled\s+(?:the\s+(?:project|app|application|package|service|code|codebase|binary|bundle|crate|module|workspace|sources?|files?)|cleanly|successfully|without\s+errors?)\b|\b(?:project|package|code|app|service|binary|crate|bundle|typescript|rust)\s+compiled\b|\bcompilation\s+(?:succeeded|passed|completed?|clean)\b/i;
+const GENERAL_DONE_RE = /\b(?:completed|done|finished|all tasks pass|shipped)\b/i;
+
+function hasMatchingToolSpan(recordedSpans: SpanData[], toolNamePattern: RegExp): boolean {
+  return recordedSpans.some(
+    (s) =>
+      s.kind === "tool_execution" &&
+      Boolean(s.attributes.tool_name) &&
+      toolNamePattern.test(String(s.attributes.tool_name)) &&
+      s.status === "OK",
+  );
+}
+
+function collectCompletionEvidenceSpans(
+  recordedSpans: SpanData[],
+  allowModelCallEvidence: boolean,
+): SpanData[] {
+  return recordedSpans.filter((s) => {
+    if (s.status !== "OK") return false;
+    if (s.kind === "tool_execution") return true;
+    if (s.kind === "verifier") {
+      return (
+        s.name !== "verification:completion_claim" &&
+        s.attributes.matched_claim !== false
+      );
+    }
+    return allowModelCallEvidence && s.kind === "model_call";
+  });
 }
 
 export class DeterministicVerifiers {
@@ -23,79 +63,61 @@ export class DeterministicVerifiers {
    * An unrelated tool call (e.g., read_file or get_market_data) cannot satisfy a claim that
    * tests passed or deployment succeeded.
    */
-  static verifyCompletionClaim(claimText: string, recordedSpans: SpanData[]): VerifierResult {
-    const claimsTests = /tests?(\s+\w+)?\s+(passed|succeeded|green|ok|passing)|\btests?\s+pass\b/i.test(claimText);
-    const claimsDeploy = /deploy(ed|ment)?\b/i.test(claimText);
-    const claimsBuild = /build(ed|ing)?\b|compiled/i.test(claimText);
-    const isClaimingDone = claimsTests || claimsDeploy || claimsBuild || /completed|done|finished|all tasks pass|shipped/i.test(claimText);
+  static verifyCompletionClaim(
+    claimText: string,
+    recordedSpans: SpanData[],
+    options?: CompletionClaimOptions,
+  ): VerifierResult {
+    const claimsTests = TESTS_CLAIM_RE.test(claimText);
+    const claimsDeploy = DEPLOY_CLAIM_RE.test(claimText);
+    const claimsBuild = BUILD_CLAIM_RE.test(claimText);
+    const isSpecificClaim = claimsTests || claimsDeploy || claimsBuild;
+    const isClaimingDone = isSpecificClaim || GENERAL_DONE_RE.test(claimText);
 
     if (!isClaimingDone) {
       return {
         passed: true,
         verifier_name: "completion_claim_verifier",
         evidence_refs: [],
+        matched_claim: false,
       };
     }
 
     // If specific outcome is claimed, require relevant matching tool spans
-    if (claimsTests) {
-      const testSpans = recordedSpans.filter(
-        (s) =>
-          s.kind === "tool_execution" &&
-          s.attributes.tool_name &&
-          /test|pytest|vitest|jest|run_command/i.test(String(s.attributes.tool_name)) &&
-          s.status === "OK"
-      );
-      if (testSpans.length === 0) {
-        return {
-          passed: false,
-          verifier_name: "completion_claim_verifier",
-          reason: "Claimed 'tests passed' but run requires test execution evidence; no successful test execution span was recorded in this run.",
-          evidence_refs: [],
-        };
-      }
+    if (claimsTests && !hasMatchingToolSpan(recordedSpans, /test|pytest|vitest|jest|run_command/i)) {
+      return {
+        passed: false,
+        verifier_name: "completion_claim_verifier",
+        reason: "Claimed 'tests passed' but run requires test execution evidence; no successful test execution span was recorded in this run.",
+        evidence_refs: [],
+        matched_claim: true,
+      };
     }
 
-    if (claimsDeploy) {
-      const deploySpans = recordedSpans.filter(
-        (s) =>
-          s.kind === "tool_execution" &&
-          s.attributes.tool_name &&
-          /deploy|docker|container/i.test(String(s.attributes.tool_name)) &&
-          s.status === "OK"
-      );
-      if (deploySpans.length === 0) {
-        return {
-          passed: false,
-          verifier_name: "completion_claim_verifier",
-          reason: "Claimed 'deployment succeeded' but run requires deployment execution evidence; no successful deployment span was recorded in this run.",
-          evidence_refs: [],
-        };
-      }
+    if (claimsDeploy && !hasMatchingToolSpan(recordedSpans, /deploy|docker|container/i)) {
+      return {
+        passed: false,
+        verifier_name: "completion_claim_verifier",
+        reason: "Claimed 'deployment succeeded' but run requires deployment execution evidence; no successful deployment span was recorded in this run.",
+        evidence_refs: [],
+        matched_claim: true,
+      };
     }
 
-    if (claimsBuild) {
-      const buildSpans = recordedSpans.filter(
-        (s) =>
-          s.kind === "tool_execution" &&
-          s.attributes.tool_name &&
-          /build|compile|tsc/i.test(String(s.attributes.tool_name)) &&
-          s.status === "OK"
-      );
-      if (buildSpans.length === 0) {
-        return {
-          passed: false,
-          verifier_name: "completion_claim_verifier",
-          reason: "Claimed 'build succeeded' but no successful build span was recorded in this run.",
-          evidence_refs: [],
-        };
-      }
+    if (claimsBuild && !hasMatchingToolSpan(recordedSpans, /build|compile|tsc/i)) {
+      return {
+        passed: false,
+        verifier_name: "completion_claim_verifier",
+        reason: "Claimed 'build succeeded' but no successful build span was recorded in this run.",
+        evidence_refs: [],
+        matched_claim: true,
+      };
     }
 
-    // General completion requires at least one successful execution or verifier span
-    const evidenceSpans = recordedSpans.filter(
-      (s) => (s.kind === "tool_execution" || s.kind === "verifier") && s.status === "OK"
-    );
+    // General completion requires at least one successful execution or non-vacuous verifier span
+    // (or a successful model_call span for pure-LLM synthesis turns offered zero tools).
+    const allowModelCallEvidence = !isSpecificClaim && options?.hasToolsAvailable === false;
+    const evidenceSpans = collectCompletionEvidenceSpans(recordedSpans, allowModelCallEvidence);
 
     if (evidenceSpans.length === 0) {
       return {
@@ -103,6 +125,7 @@ export class DeterministicVerifiers {
         verifier_name: "completion_claim_verifier",
         reason: "Completion claimed but zero successful execution or verification spans recorded in this run.",
         evidence_refs: [],
+        matched_claim: true,
       };
     }
 
@@ -110,6 +133,7 @@ export class DeterministicVerifiers {
       passed: true,
       verifier_name: "completion_claim_verifier",
       evidence_refs: evidenceSpans.map((s) => s.span_id),
+      matched_claim: true,
     };
   }
 

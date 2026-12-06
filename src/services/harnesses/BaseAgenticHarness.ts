@@ -852,7 +852,16 @@ export default class BaseAgenticHarness {
       modelSpan.end("OK");
       TraceExporter.getGlobalInstance().enqueueSpan(modelSpan.toJSON());
     } catch (err: unknown) {
-      modelSpan.end("ERROR", err instanceof Error ? err.message : String(err));
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.context.signal?.aborted) {
+        modelSpan.setAttributes({
+          cancelled: true,
+          cancel_category: "CLIENT",
+        });
+        modelSpan.end("UNSET", errMsg);
+      } else {
+        modelSpan.end("ERROR", errMsg);
+      }
       TraceExporter.getGlobalInstance().enqueueSpan(modelSpan.toJSON());
       throw err;
     }

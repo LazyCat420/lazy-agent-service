@@ -375,25 +375,73 @@ function buildFinalConversationMeta(
   return finalMeta;
 }
 
+function resolveHasToolsAvailable(
+  context: FinalizerContext,
+  resolvedEnabledTools?: string[] | null,
+): boolean | undefined {
+  if (Array.isArray(resolvedEnabledTools)) {
+    return resolvedEnabledTools.length > 0;
+  }
+  const optEnabled = context.options?.enabledTools;
+  if (Array.isArray(optEnabled)) {
+    return optEnabled.length > 0;
+  }
+  const runtimeFinalTools = (context as { runtimeTools?: { finalTools?: unknown[] } })
+    .runtimeTools?.finalTools;
+  if (Array.isArray(runtimeFinalTools)) {
+    return runtimeFinalTools.length > 0;
+  }
+  if (Array.isArray(context.options?.tools)) {
+    return context.options.tools.length > 0;
+  }
+  return undefined;
+}
+
+function resolveVerifierTraceFields(context: FinalizerContext): {
+  traceId: string;
+  parentSpanId: string | null;
+} {
+  const rootSpan = (context as { rootSpan?: { trace_id?: string; span_id?: string } }).rootSpan;
+  const traceId =
+    TraceContext.traceId() ||
+    rootSpan?.trace_id ||
+    context.traceId ||
+    crypto.randomUUID().replaceAll("-", "").slice(0, 32);
+  const parentSpanId = TraceContext.currentSpanId() || rootSpan?.span_id || null;
+  return { traceId, parentSpanId };
+}
+
 function runFinalizerVerification(
   context: FinalizerContext,
   text: string | null,
-): { passed: boolean; reason?: string; evidence_refs: string[] } | null {
+  resolvedEnabledTools?: string[] | null,
+): { passed: boolean; reason?: string; evidence_refs: string[]; matched_claim?: boolean } | null {
   try {
     const effectiveRunId =
       (context as any).runId || TraceContext.runId() || context.agentConversationId || "run_final";
+    const project = context.project || "unknown";
+    const agentRole = context.agent || "unknown";
     const runSpans = RunEvidenceStore.getGlobalInstance().getSpans(effectiveRunId);
     const recordedSpans =
-      runSpans.length > 0 ? runSpans : TraceExporter.getGlobalInstance().getQueuedSpans();
-    const verResult = DeterministicVerifiers.verifyCompletionClaim(text || "", recordedSpans);
+      runSpans.length > 0
+        ? runSpans
+        : TraceExporter.getGlobalInstance()
+            .getQueuedSpans()
+            .filter((s) => s.run_id === effectiveRunId);
+    const hasToolsAvailable = resolveHasToolsAvailable(context, resolvedEnabledTools);
+    const verResult = DeterministicVerifiers.verifyCompletionClaim(
+      text || "",
+      recordedSpans,
+      hasToolsAvailable === undefined ? undefined : { hasToolsAvailable },
+    );
+    if (verResult.matched_claim === false) {
+      logger.debug(
+        `[DeterministicVerifiers] No completion claim matched (run=${effectiveRunId}, project=${project}, agent=${agentRole})`,
+      );
+    }
 
-    const effectiveTraceId =
-      TraceContext.traceId() ||
-      (context as any).rootSpan?.trace_id ||
-      context.traceId ||
-      crypto.randomUUID().replaceAll("-", "").slice(0, 32);
-    const effectiveParentSpanId =
-      TraceContext.currentSpanId() || (context as any).rootSpan?.span_id || null;
+    const { traceId: effectiveTraceId, parentSpanId: effectiveParentSpanId } =
+      resolveVerifierTraceFields(context);
 
     const verSpan = new Span({
       trace_id: effectiveTraceId,
@@ -405,6 +453,9 @@ function runFinalizerVerification(
         passed: verResult.passed,
         reason: verResult.reason,
         evidence_count: verResult.evidence_refs.length,
+        project,
+        agent_role: agentRole,
+        matched_claim: verResult.matched_claim,
       },
     });
     verSpan.end(verResult.passed ? "OK" : "ERROR", verResult.reason);
@@ -623,7 +674,7 @@ export async function finalizeTextGeneration(
     );
   }
 
-  const verResult = runFinalizerVerification(context, text);
+  const verResult = runFinalizerVerification(context, text, resolvedEnabledTools);
 
   emitFinalizerDoneEvent(
     context,

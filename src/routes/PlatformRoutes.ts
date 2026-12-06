@@ -25,6 +25,7 @@ import { guardStats } from "../services/ToolCallGuard.ts";
 import { getErrorMessage } from "../utils/ErrorHelpers.ts";
 import { stripMcpPrefix } from "../services/McpPrefix.ts";
 import MongoWrapper from "../wrappers/MongoWrapper.ts";
+import { TraceExporter } from "../platform/trace/TraceExporter.ts";
 import { TRADING_MONGO_DB } from "../../config.ts";
 
 const router = Router();
@@ -572,6 +573,10 @@ router.get(
 );
 
 const TELEMETRY_URL = process.env.TELEMETRY_SERVICE_URL || "http://10.0.0.16:5595";
+
+router.get("/telemetry/exporter", (_req: Request, res: Response) => {
+  res.json(TraceExporter.getGlobalInstance().getMetrics());
+});
 
 router.get(
   "/telemetry/runs",

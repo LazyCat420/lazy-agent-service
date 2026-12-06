@@ -37,6 +37,14 @@ import {
   SERVER_SENT_EVENT_TYPES,
 } from "@rodrigo-barraza/utilities-library/taxonomy";
 import { runCoreLoop } from "./CoreLoop.ts";
+import { Span } from "../../platform/trace/Span.ts";
+import { TraceContext } from "../../platform/trace/TraceContext.ts";
+import { TraceExporter } from "../../platform/trace/TraceExporter.ts";
+import { HarnessInstrumenter } from "../../platform/trace/HarnessInstrumenter.ts";
+import type {
+  SideEffectClass,
+  SpanStatus,
+} from "../../platform/contracts/telemetry.ts";
 import {
   buildCoreLoopHooks,
   shouldSkipTradingLearning,
@@ -59,6 +67,7 @@ export interface AgentRouteAdapterContext {
   agent?: string | null;
   conversationId?: string | null;
   agentConversationId?: string | null;
+  runId?: string | null;
   traceId?: string | null;
   workspaceRoot?: string | null;
   skipMemoryExtraction?: boolean;
@@ -324,12 +333,183 @@ function* yieldNonStreamingResponseChunks(
   }
 }
 
+interface ModelSpanUsageTotals {
+  inputTokens: number;
+  outputTokens: number;
+  cacheTokens: number;
+  totalTokens: number;
+  sawUsage: boolean;
+  sawCache: boolean;
+}
+
+function recordUsageIntoTotals(
+  totals: ModelSpanUsageTotals,
+  usage: Record<string, unknown> | undefined,
+): void {
+  if (!usage) return;
+  const fields: Array<["inputTokens" | "outputTokens" | "totalTokens", string]> = [
+    ["inputTokens", "inputTokens"],
+    ["outputTokens", "outputTokens"],
+    ["totalTokens", "totalTokens"],
+  ];
+  for (const [targetKey, sourceKey] of fields) {
+    const val = usage[sourceKey];
+    if (typeof val === "number") {
+      totals[targetKey] += val;
+      totals.sawUsage = true;
+    }
+  }
+  const cacheVal =
+    typeof usage.cacheReadInputTokens === "number"
+      ? usage.cacheReadInputTokens
+      : typeof usage.cacheTokens === "number"
+        ? usage.cacheTokens
+        : undefined;
+  if (cacheVal !== undefined) {
+    totals.cacheTokens += cacheVal;
+    totals.sawCache = true;
+    totals.sawUsage = true;
+  }
+}
+
+function createCoreModelAttemptSpan(
+  context: AgentRouteAdapterContext,
+  attempt: number,
+) {
+  const activeCtx = TraceContext.get();
+  const runId =
+    activeCtx?.run_id ||
+    context.runId ||
+    context.agentConversationId ||
+    "unassigned_run";
+  const parentSpanId =
+    activeCtx?.currentSpan?.span_id ?? activeCtx?.current_span_id ?? null;
+  const modelSpan = new Span({
+    trace_id: activeCtx?.trace_id || context.traceId || undefined,
+    parent_span_id: parentSpanId,
+    run_id: runId,
+    name: `llm.generate:${context.resolvedModel}`,
+    kind: "model_call",
+    attributes: {
+      model: context.resolvedModel,
+      provider: context.providerName || "unknown",
+      attempt,
+    },
+  });
+  const usageTotals: ModelSpanUsageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheTokens: 0,
+    totalTokens: 0,
+    sawUsage: false,
+    sawCache: false,
+  };
+  let finished = false;
+  const finish = (
+    status: SpanStatus,
+    message?: string,
+    extraAttrs?: Record<string, unknown>,
+  ): void => {
+    if (finished) return;
+    finished = true;
+    if (usageTotals.sawUsage) {
+      modelSpan.setAttributes({
+        tokens_input: usageTotals.inputTokens,
+        tokens_output: usageTotals.outputTokens,
+        total_tokens:
+          usageTotals.totalTokens > 0
+            ? usageTotals.totalTokens
+            : usageTotals.inputTokens + usageTotals.outputTokens,
+        ...(usageTotals.sawCache ? { tokens_cache: usageTotals.cacheTokens } : {}),
+      });
+    }
+    if (extraAttrs) {
+      modelSpan.setAttributes(extraAttrs);
+    }
+    modelSpan.end(status, message);
+    TraceExporter.getGlobalInstance().enqueueSpan(modelSpan.toJSON());
+  };
+  return {
+    modelSpan,
+    traceId: modelSpan.trace_id,
+    runId,
+    usageTotals,
+    finish,
+    isFinished: () => finished,
+  };
+}
+
+function emitOverflowRetrySpan(
+  context: AgentRouteAdapterContext,
+  traceId: string,
+  parentSpanId: string,
+  runId: string,
+  nextAttempt: number,
+  reducedMaxTokens: number,
+): void {
+  const retrySpan = new Span({
+    trace_id: traceId,
+    parent_span_id: parentSpanId,
+    run_id: runId,
+    name: `llm.retry:${context.resolvedModel}`,
+    kind: "retry",
+    attributes: {
+      model: context.resolvedModel,
+      provider: context.providerName || "unknown",
+      attempt: nextAttempt,
+      reason: "context_overflow",
+      reduced_max_tokens: reducedMaxTokens,
+    },
+  });
+  retrySpan.end("OK");
+  TraceExporter.getGlobalInstance().enqueueSpan(retrySpan.toJSON());
+}
+
+function recordStreamChunkUsage(
+  totals: ModelSpanUsageTotals,
+  chunk: StreamChunk,
+): void {
+  if (typeof chunk === "object" && chunk !== null && chunk.type === "usage") {
+    recordUsageIntoTotals(
+      totals,
+      chunk.usage as unknown as Record<string, unknown>,
+    );
+  }
+}
+
+function endModelSpanOnExit(
+  finish: (status: SpanStatus, message?: string, extraAttrs?: Record<string, unknown>) => void,
+  aborted: boolean,
+): void {
+  if (aborted) {
+    finish("UNSET", "Stream cancelled by client", {
+      cancelled: true,
+      cancel_category: "CLIENT",
+    });
+  } else {
+    finish("OK");
+  }
+}
+
+function endModelSpanOnAbortOrError(
+  finish: (status: SpanStatus, message?: string, extraAttrs?: Record<string, unknown>) => void,
+  aborted: boolean,
+  message: string,
+): void {
+  if (aborted) {
+    finish("UNSET", message, { cancelled: true, cancel_category: "CLIENT" });
+  } else {
+    finish("ERROR", message);
+  }
+}
+
 async function* streamCoreModelWithRetry(
   context: AgentRouteAdapterContext,
   baseOptions: Record<string, unknown>,
   request: CoreModelRequest,
 ): AsyncGenerator<StreamChunk> {
   if (request.finalPass) context.canonicalBudget?.allowFinalPass();
+  const isAborted = () => Boolean(request.signal?.aborted);
   let maxTokens = context.options.maxTokens;
   for (let attempt = 0; ; attempt++) {
     const expanded = prepareExpandedMessagesForCoreModel(request, context);
@@ -342,6 +522,7 @@ async function* streamCoreModelWithRetry(
       signal: request.signal,
     };
 
+    const spanHandle = createCoreModelAttemptSpan(context, attempt);
     let yielded = false;
     try {
       if (typeof context.provider.generateTextStream === "function") {
@@ -351,9 +532,11 @@ async function* streamCoreModelWithRetry(
           providerCallOptions,
         );
         for await (const chunk of stream) {
+          recordStreamChunkUsage(spanHandle.usageTotals, chunk);
           yielded = true;
           yield chunk;
         }
+        endModelSpanOnExit(spanHandle.finish, isAborted());
         return;
       }
 
@@ -363,9 +546,11 @@ async function* streamCoreModelWithRetry(
           context.resolvedModel,
           providerCallOptions,
         );
+        recordUsageIntoTotals(spanHandle.usageTotals, response.usage);
         yield* yieldNonStreamingResponseChunks(response, () => {
           yielded = true;
         });
+        endModelSpanOnExit(spanHandle.finish, isAborted());
         return;
       }
 
@@ -373,15 +558,29 @@ async function* streamCoreModelWithRetry(
         "Provider supports neither generateTextStream nor generateText",
       );
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      endModelSpanOnAbortOrError(spanHandle.finish, isAborted(), errMsg);
       const reduced =
         attempt === 0 && !yielded
           ? resolveOverflowReducedTokens(maxTokens, error)
           : null;
       if (reduced !== null) {
+        emitOverflowRetrySpan(
+          context,
+          spanHandle.traceId,
+          spanHandle.modelSpan.span_id,
+          spanHandle.runId,
+          attempt + 1,
+          reduced,
+        );
         maxTokens = reduced;
         continue;
       }
       throw error;
+    } finally {
+      if (!spanHandle.isFinished()) {
+        endModelSpanOnExit(spanHandle.finish, isAborted());
+      }
     }
   }
 }
@@ -406,6 +605,11 @@ const coreModelForAgent = (context: AgentRouteAdapterContext): CoreModel => {
     streamCoreModelWithRetry(context, baseOptions, request);
 };
 
+const classifyCoreToolSideEffect = (toolName: string): SideEffectClass =>
+  /write|replace|create|save|delete|remove|drop|deploy|kill/i.test(toolName)
+    ? "MUTATING"
+    : "READ_ONLY";
+
 const toCoreToolsForAgent = (
   context: AgentRouteAdapterContext,
 ): CoreTool[] =>
@@ -416,24 +620,34 @@ const toCoreToolsForAgent = (
     execute: async (
       args: Record<string, unknown>,
       toolContext: CoreToolContext,
-    ) => {
-      if (typeof context.runtimeToolExecutor === "function") {
-        return context.runtimeToolExecutor(
-          { id: toolContext.toolCallId, name: schema.name, args },
-          toolContext.signal,
-        );
-      }
-      return ToolOrchestratorService.executeTool(schema.name, args, {
-        project: context.project || "default",
-        username: context.username || "anonymous",
-        agent: context.agent || null,
-        agentConversationId: context.agentConversationId || "",
-        conversationId: context.conversationId || undefined,
-        traceId: context.traceId || null,
-        signal: toolContext.signal,
-        workspaceRoot: context.workspaceRoot || undefined,
-      });
-    },
+    ) =>
+      // None of the runtimeToolExecutor implementations in this repo wrap with
+      // HarnessInstrumenter.traceToolExecution, so instrumenting here avoids
+      // double-instrumentation while covering both profile-admitted and direct calls.
+      HarnessInstrumenter.traceToolExecution(
+        schema.name,
+        args,
+        undefined,
+        classifyCoreToolSideEffect(schema.name),
+        async () => {
+          if (typeof context.runtimeToolExecutor === "function") {
+            return context.runtimeToolExecutor(
+              { id: toolContext.toolCallId, name: schema.name, args },
+              toolContext.signal,
+            );
+          }
+          return ToolOrchestratorService.executeTool(schema.name, args, {
+            project: context.project || "default",
+            username: context.username || "anonymous",
+            agent: context.agent || null,
+            agentConversationId: context.agentConversationId || "",
+            conversationId: context.conversationId || undefined,
+            traceId: context.traceId || null,
+            signal: toolContext.signal,
+            workspaceRoot: context.workspaceRoot || undefined,
+          });
+        },
+      ),
   }));
 
 export type AgentRouteCoreLoopInput = AgentRouteAdapterContext;

@@ -1,4 +1,5 @@
 import type { SpanData, AgentRunManifest, TelemetryBatch } from "../contracts/telemetry.ts";
+import logger from "../../utils/logger.ts";
 
 export interface ExporterConfig {
   collectorEndpoint: string;
@@ -7,6 +8,10 @@ export interface ExporterConfig {
   flushIntervalMs?: number;
   serviceSource?: string;
   authToken?: string;
+  backoffBaseMs?: number;
+  maxBackoffMs?: number;
+  requestTimeoutMs?: number;
+  warnIntervalMs?: number;
 }
 
 export interface ExporterMetrics {
@@ -15,6 +20,8 @@ export interface ExporterMetrics {
   overflow_drops: number;
   export_failures: number;
   rejected_batches: number;
+  requeued_batches: number;
+  consecutive_failures: number;
   successful_exports: number;
   last_success_time: string | null;
   last_failure_time: string | null;
@@ -27,6 +34,10 @@ export const DEFAULT_EXPORTER_CONFIG: ExporterConfig = {
   flushIntervalMs: 5000,
   serviceSource: "lazy-agent-service",
   authToken: process.env.TELEMETRY_SERVICE_TOKEN,
+  backoffBaseMs: 1000,
+  maxBackoffMs: 60_000,
+  requestTimeoutMs: 3000,
+  warnIntervalMs: 30_000,
 };
 
 /**
@@ -74,11 +85,16 @@ export class TraceExporter {
   private config: ExporterConfig;
   private timer: NodeJS.Timeout | null = null;
   private isFlushing = false;
+  private activeFlushPromise: Promise<boolean> | null = null;
+  private nextAttemptAtMs = 0;
+  private lastWarnAtMs = 0;
 
   // Producer-side observability metrics
   private overflowDrops = 0;
   private exportFailures = 0;
   private rejectedBatches = 0;
+  private requeuedBatches = 0;
+  private consecutiveFailures = 0;
   private successfulExports = 0;
   private lastSuccessTime: string | null = null;
   private lastFailureTime: string | null = null;
@@ -103,10 +119,10 @@ export class TraceExporter {
   }
 
   enqueueSpan(span: SpanData): void {
-    const max = this.config.maxQueueSize || 2000;
+    const max = this.config.maxQueueSize ?? 2000;
     if (this.queue.length >= max) {
-      // Drop oldest 10% to prevent unbounded memory growth and track drops
-      const droppedCount = Math.floor(max * 0.1);
+      // Drop oldest 10% (at least 1) to prevent unbounded memory growth and track drops
+      const droppedCount = Math.max(1, Math.floor(max * 0.1));
       this.queue.splice(0, droppedCount);
       this.overflowDrops += droppedCount;
     }
@@ -114,13 +130,69 @@ export class TraceExporter {
   }
 
   enqueueRun(run: AgentRunManifest): void {
-    const max = this.config.maxQueueSize || 2000;
+    const max = this.config.maxQueueSize ?? 2000;
     if (this.runQueue.length >= max) {
-      const droppedCount = Math.floor(max * 0.1);
+      const droppedCount = Math.max(1, Math.floor(max * 0.1));
       this.runQueue.splice(0, droppedCount);
       this.overflowDrops += droppedCount;
     }
     this.runQueue.push(run);
+  }
+
+  private requeueBounded<T>(failed: T[], current: T[], max: number): T[] {
+    if (failed.length === 0) return current;
+    const combined = [...failed, ...current];
+    if (combined.length > max) {
+      const excess = combined.length - max;
+      combined.splice(0, excess);
+      this.overflowDrops += excess;
+    }
+    return combined;
+  }
+
+  private warnThrottled(message: string): void {
+    const now = Date.now();
+    const interval = this.config.warnIntervalMs ?? 30_000;
+    if (this.lastWarnAtMs === 0 || now - this.lastWarnAtMs >= interval) {
+      this.lastWarnAtMs = now;
+      logger.warn(message);
+    }
+  }
+
+  private recordRetryableFailure(
+    spansToExport: SpanData[],
+    runsToExport: AgentRunManifest[],
+    reason: string,
+  ): void {
+    const max = this.config.maxQueueSize ?? 2000;
+    this.queue = this.requeueBounded(spansToExport, this.queue, max);
+    this.runQueue = this.requeueBounded(runsToExport, this.runQueue, max);
+    this.exportFailures++;
+    this.consecutiveFailures++;
+    this.requeuedBatches++;
+    this.lastFailureTime = new Date().toISOString();
+    const baseMs = this.config.backoffBaseMs ?? 1000;
+    const maxBackoffMs = this.config.maxBackoffMs ?? 60_000;
+    const backoffMs = Math.min(maxBackoffMs, baseMs * 2 ** (this.consecutiveFailures - 1));
+    this.nextAttemptAtMs = Date.now() + backoffMs;
+    this.warnThrottled(
+      `[TraceExporter] Export failed (${reason}); requeued ${spansToExport.length} span(s) and ${runsToExport.length} run(s), backoff ${backoffMs}ms (consecutive_failures=${this.consecutiveFailures})`,
+    );
+  }
+
+  private async recordRejectedBatch(res: Response): Promise<void> {
+    let bodySnippet = "";
+    try {
+      bodySnippet = (await res.text()).slice(0, 200);
+    } catch {
+      bodySnippet = "";
+    }
+    this.exportFailures++;
+    this.rejectedBatches++;
+    this.lastFailureTime = new Date().toISOString();
+    this.warnThrottled(
+      `[TraceExporter] Collector rejected telemetry batch with HTTP ${res.status}${bodySnippet ? `: ${bodySnippet}` : ""}`,
+    );
   }
 
   private startPeriodicFlush(): void {
@@ -129,17 +201,20 @@ export class TraceExporter {
       this.flush().catch(() => {
         // Suppress unhandled rejections — telemetry never crashes runtime
       });
-    }, this.config.flushIntervalMs || 5000);
+    }, this.config.flushIntervalMs ?? 5000);
     if (this.timer.unref) this.timer.unref();
   }
 
-  async flush(): Promise<void> {
-    if (this.isFlushing || (this.queue.length === 0 && this.runQueue.length === 0)) {
-      return;
+  private async performFlush(bypassBackoff: boolean): Promise<boolean> {
+    if (this.queue.length === 0 && this.runQueue.length === 0) {
+      return true;
+    }
+    if (!bypassBackoff && Date.now() < this.nextAttemptAtMs) {
+      return false;
     }
 
     this.isFlushing = true;
-    const batchSize = this.config.batchSize || 50;
+    const batchSize = this.config.batchSize ?? 50;
     const spansToExport = this.queue.splice(0, batchSize);
     const runsToExport = this.runQueue.splice(0, batchSize);
 
@@ -152,8 +227,12 @@ export class TraceExporter {
         runs: sanitizeTelemetryPayload(runsToExport) as AgentRunManifest[],
       };
 
+      const body = JSON.stringify(batch);
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const timeoutId = setTimeout(
+        () => controller.abort(),
+        this.config.requestTimeoutMs ?? 3000,
+      );
 
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
@@ -166,41 +245,103 @@ export class TraceExporter {
         const res = await fetch(this.config.collectorEndpoint, {
           method: "POST",
           headers,
-          body: JSON.stringify(batch),
+          body,
           signal: controller.signal,
         });
 
         if (res.ok) {
           this.successfulExports++;
           this.lastSuccessTime = new Date().toISOString();
-        } else {
-          // HTTP rejection counts as failure
-          this.exportFailures++;
-          this.rejectedBatches++;
-          this.lastFailureTime = new Date().toISOString();
+          this.consecutiveFailures = 0;
+          this.nextAttemptAtMs = 0;
+          return true;
         }
-      } catch {
-        // Network failure or timeout
-        this.exportFailures++;
-        this.lastFailureTime = new Date().toISOString();
+        if (res.status === 429 || res.status >= 500) {
+          this.recordRetryableFailure(spansToExport, runsToExport, `HTTP ${res.status}`);
+          return false;
+        }
+        await this.recordRejectedBatch(res);
+        return false;
+      } catch (err: unknown) {
+        const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+        this.recordRetryableFailure(spansToExport, runsToExport, reason);
+        return false;
       } finally {
         clearTimeout(timeoutId);
       }
-    } catch {
+    } catch (err: unknown) {
+      // Payload serialization error — drop poison batch rather than looping forever
       this.exportFailures++;
+      this.rejectedBatches++;
       this.lastFailureTime = new Date().toISOString();
+      const reason = err instanceof Error ? err.message : String(err);
+      this.warnThrottled(`[TraceExporter] Dropping unserializable telemetry batch: ${reason}`);
+      return false;
     } finally {
       this.isFlushing = false;
     }
   }
 
+  private beginTrackedFlush(bypassBackoff: boolean): Promise<boolean> {
+    const promise = this.performFlush(bypassBackoff).finally(() => {
+      if (this.activeFlushPromise === promise) {
+        this.activeFlushPromise = null;
+      }
+    });
+    this.activeFlushPromise = promise;
+    return promise;
+  }
+
+  private async awaitWithTimeout(promise: Promise<boolean>, timeoutMs: number): Promise<boolean> {
+    let timerId: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<boolean>((resolve) => {
+          timerId = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timerId !== undefined) clearTimeout(timerId);
+    }
+  }
+
+  async flush(options?: { bypassBackoff?: boolean }): Promise<void> {
+    if (this.isFlushing || this.activeFlushPromise) {
+      return;
+    }
+    const bypassBackoff = options?.bypassBackoff === true;
+    if (this.queue.length === 0 && this.runQueue.length === 0) {
+      return;
+    }
+    if (!bypassBackoff && Date.now() < this.nextAttemptAtMs) {
+      return;
+    }
+    await this.beginTrackedFlush(bypassBackoff);
+  }
+
   /**
    * Bounded shutdown flush that drains the complete queue in batches within the timeout.
+   * Awaits any in-flight flush instead of spinning, and stops early if a flush fails or is backed off.
    */
   async flushAll(timeoutMs: number = 5000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    while ((this.queue.length > 0 || this.runQueue.length > 0) && Date.now() < deadline) {
-      await this.flush();
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      if (this.activeFlushPromise) {
+        const ok = await this.awaitWithTimeout(this.activeFlushPromise, remaining);
+        if (!ok) break;
+        continue;
+      }
+      if (this.queue.length === 0 && this.runQueue.length === 0) {
+        break;
+      }
+      if (Date.now() < this.nextAttemptAtMs) {
+        break;
+      }
+      const ok = await this.awaitWithTimeout(this.beginTrackedFlush(false), remaining);
+      if (!ok) break;
     }
   }
 
@@ -219,6 +360,8 @@ export class TraceExporter {
       overflow_drops: this.overflowDrops,
       export_failures: this.exportFailures,
       rejected_batches: this.rejectedBatches,
+      requeued_batches: this.requeuedBatches,
+      consecutive_failures: this.consecutiveFailures,
       successful_exports: this.successfulExports,
       last_success_time: this.lastSuccessTime,
       last_failure_time: this.lastFailureTime,
@@ -231,7 +374,13 @@ export class TraceExporter {
     this.overflowDrops = 0;
     this.exportFailures = 0;
     this.rejectedBatches = 0;
+    this.requeuedBatches = 0;
+    this.consecutiveFailures = 0;
     this.successfulExports = 0;
+    this.nextAttemptAtMs = 0;
+    this.lastWarnAtMs = 0;
+    this.lastSuccessTime = null;
+    this.lastFailureTime = null;
   }
 
   stop(): void {

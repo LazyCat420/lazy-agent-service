@@ -36,9 +36,13 @@ export class RunEvidenceStore {
     if (!runId || runId === "unassigned_run") return;
 
     let spans = this.runs.get(runId);
-    if (!spans) {
+    if (spans) {
+      // Refresh Map insertion order so active long-running workflows stay warm for LRU eviction.
+      this.runs.delete(runId);
+      this.runs.set(runId, spans);
+    } else {
       if (this.runs.size >= this.maxRuns) {
-        // Drop oldest run
+        // Drop least-recently-used run
         const oldest = this.runs.keys().next().value;
         if (oldest) this.runs.delete(oldest);
       }
@@ -47,8 +51,8 @@ export class RunEvidenceStore {
     }
 
     if (spans.length >= this.maxSpansPerRun) {
-      // Drop oldest 10%
-      spans.splice(0, Math.floor(this.maxSpansPerRun * 0.1));
+      // Drop oldest 10% (at least 1 so small maxSpansPerRun limits still bound growth)
+      spans.splice(0, Math.max(1, Math.floor(this.maxSpansPerRun * 0.1)));
     }
     spans.push(span);
   }

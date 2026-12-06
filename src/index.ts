@@ -7,6 +7,7 @@ import {
   onListening,
   startRuntime,
 } from "./boot/runtime.ts";
+import { TraceExporter } from "./platform/trace/TraceExporter.ts";
 import logger from "./utils/logger.ts";
 
 // Install process-level shutdown handlers (SIGTERM, SIGINT → runCleanupFunctions)
@@ -18,6 +19,7 @@ const otelGlobal = globalThis as typeof globalThis & { __lazyOtelShutdown?: () =
 registerCleanup(async () => {
   await otelGlobal.__lazyOtelShutdown?.();
 });
+registerCleanup(() => TraceExporter.getGlobalInstance().flushAll(3000));
 
 const runtime = createHttpRuntime();
 

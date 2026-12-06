@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import crypto from "node:crypto";
 import { HarnessInstrumenter } from "../trace/HarnessInstrumenter.ts";
 import { TraceContext } from "../trace/TraceContext.ts";
@@ -11,8 +11,9 @@ import type { SpanData } from "../contracts/telemetry.ts";
 
 describe("Phase 1: Harness Trace Propagation, Redaction & Verifier Evidence", () => {
   beforeEach(() => {
-    RunEvidenceStore.getGlobalInstance().clear();
+    RunEvidenceStore.getGlobalInstance().clearAll();
     TraceExporter.getGlobalInstance().clear();
+    vi.unstubAllGlobals();
   });
 
   it("produces a fully connected trace across root run, model calls, tools, retries, and delegated agents", async () => {
@@ -126,14 +127,18 @@ describe("Phase 1: Harness Trace Propagation, Redaction & Verifier Evidence", ()
       }
     );
 
-    // Complete root run
+    // Assert trace connectivity in evidence store before completion clears it
+    const activeRootSpans = RunEvidenceStore.getGlobalInstance().getSpans(rootRunId);
+    expect(activeRootSpans.length).toBeGreaterThan(4);
+
+    // Complete root run (clears RunEvidenceStore entry after enqueuing span + manifest)
     instrumenter.complete("completed");
+    expect(RunEvidenceStore.getGlobalInstance().getSpans(rootRunId)).toHaveLength(0);
 
-    // Assert trace connectivity in evidence store
-    const rootSpans = RunEvidenceStore.getGlobalInstance().getSpans(rootRunId);
+    // All enqueued spans for root run must share the single root trace_id
+    const allQueued = TraceExporter.getGlobalInstance().getQueuedSpans();
+    const rootSpans = allQueued.filter((s) => s.run_id === rootRunId);
     expect(rootSpans.length).toBeGreaterThan(4);
-
-    // All spans must share the single root trace_id
     for (const span of rootSpans) {
       expect(span.trace_id).toBe(rootTraceId);
       expect(span.run_id).toBe(rootRunId);
@@ -145,7 +150,6 @@ describe("Phase 1: Harness Trace Propagation, Redaction & Verifier Evidence", ()
     expect(instrumenter.runManifest.total_tokens).toBe(550);
 
     // Verify delegation join span exists
-    const allQueued = TraceExporter.getGlobalInstance().getQueuedSpans();
     const joinSpan = allQueued.find((s) => s.kind === "delegation_join");
     expect(joinSpan).toBeDefined();
     expect(joinSpan?.trace_id).toBe(rootTraceId);
@@ -250,8 +254,15 @@ describe("Phase 1: Harness Trace Propagation, Redaction & Verifier Evidence", ()
     const exporter = TraceExporter.getGlobalInstance();
     exporter.enqueueSpan(span.toJSON());
 
-    // Flush the exporter queue (simulating exporter network flush)
+    // Simulate collector outage first: exporter requeues without losing evidence
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
     await exporter.flushAll(500);
+    expect(exporter.getQueueLength().spans).toBe(1);
+    expect(DeterministicVerifiers.verifyRunEvidence("Unit tests passed", runId).passed).toBe(true);
+
+    // Flush the exporter queue successfully (drains queue to 0)
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200 })));
+    await exporter.flush({ bypassBackoff: true });
     expect(exporter.getQueueLength().spans).toBe(0);
 
     // Verifier MUST still be able to verify using RunEvidenceStore
@@ -338,6 +349,9 @@ describe("Phase 1: Harness Trace Propagation, Redaction & Verifier Evidence", ()
     expect(caughtError).toBe(true);
     expect(instrumenter.runManifest.status).toBe("cancelled");
     expect(instrumenter.runManifest.end_time).toBeDefined();
+    expect(instrumenter.rootSpan.status).toBe("UNSET");
+    expect(instrumenter.rootSpan.attributes.cancelled).toBe(true);
+    expect(instrumenter.rootSpan.attributes.cancel_category).toBe("CLIENT");
 
     // Provider setup error test
     const setupModel = HarnessInstrumenter.startModelSpan("invalid-model", "vllm");
