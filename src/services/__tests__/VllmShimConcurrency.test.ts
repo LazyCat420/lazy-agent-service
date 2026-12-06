@@ -99,12 +99,15 @@ describe("UpstreamSemaphore", () => {
 describe("VllmShimService.limitFor", () => {
   beforeEach(() => {
     delete process.env.VLLM_SHIM_MAX_CONCURRENT_GOLD_SPARK;
+    delete process.env.VLLM_SHIM_MAX_CONCURRENT_DELL1;
+    delete process.env.VLLM_SHIM_MAX_CONCURRENT_DELL2;
     delete process.env.VLLM_SHIM_MAX_CONCURRENT_JETSON;
     VllmShimService.resetSemaphores();
   });
 
-  it("defaults gold-spark and dell2 to 4", () => {
+  it("defaults gold-spark, dell1, and dell2 to 4", () => {
     expect(VllmShimService.limitFor("gold-spark")).toBe(4);
+    expect(VllmShimService.limitFor("dell1")).toBe(4);
     expect(VllmShimService.limitFor("dell2")).toBe(4);
   });
 

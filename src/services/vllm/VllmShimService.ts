@@ -8,13 +8,16 @@ import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
   POOL_MEMBERS,
   acquirePoolInFlight,
+  extractPreferredMember,
   markPoolMemberDown,
   poolMemberCooldownMs,
+  poolMemberDown,
   poolStats,
   readGauges,
   recordPoolServed,
   releasePoolInFlight,
   selectPoolMember,
+  type PoolMember,
   type PoolSelection,
 } from "./VllmPool.js";
 import { type Request, type Response } from "express";
@@ -169,6 +172,7 @@ const UPSTREAM_HEADERS_TIMEOUT_MS = 900_000;
  */
 const DEFAULT_MAX_CONCURRENT: Record<string, number> = {
   "gold-spark": 4,
+  dell1: 4,
   dell2: 4,
 };
 
@@ -1478,20 +1482,124 @@ export class VllmShimService {
     return match ? match[1] || "/" : null;
   }
 
+  private static poolModelsTimeoutMs(): number {
+    const raw = Number(process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw > 0 ? raw : 1200;
+  }
+
+  private static firstGenerationModelId(items: Record<string, unknown>[]): string | null {
+    for (const item of items) {
+      const raw = item.id ?? item.name;
+      if (typeof raw !== "string" || !raw) continue;
+      if (this.NON_LLM_MODELS.has(raw.toLowerCase()) || /embed/i.test(raw)) continue;
+      return raw;
+    }
+    return null;
+  }
+
+  private static async fetchPoolMemberModels(
+    member: PoolMember,
+    originalPath: string,
+  ): Promise<{ member: PoolMember; items: Record<string, unknown>[] } | null> {
+    try {
+      const targetUrl = `${member.url.replace(/\/$/, "")}${originalPath}`;
+      const response = await fetch(targetUrl, {
+        method: "GET",
+        headers: { "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(this.poolModelsTimeoutMs()),
+      });
+      if (!response.ok) return null;
+      const parsed: unknown = await response.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      const filtered = this.filterModels(parsed as Record<string, unknown>);
+      const enriched = await this.enrichModels(filtered, member.url);
+      const rawList: unknown[] = Array.isArray(enriched.data)
+        ? enriched.data
+        : Array.isArray(enriched.models)
+          ? enriched.models
+          : [];
+      const items = rawList.filter(
+        (item): item is Record<string, unknown> => Boolean(item && typeof item === "object"),
+      );
+      const activeId = this.firstGenerationModelId(items);
+      if (activeId) this.setActiveModel(member.name, activeId);
+      return { member, items };
+    } catch {
+      return null;
+    }
+  }
+
+  private static mergePoolModelItems(
+    responses: Array<{ member: PoolMember; items: Record<string, unknown>[] }>,
+  ): Record<string, unknown>[] {
+    const seen = new Set<string>();
+    const merged: Record<string, unknown>[] = [];
+    for (const { items } of responses) {
+      for (const item of items) {
+        const id =
+          typeof item.id === "string"
+            ? item.id
+            : typeof item.name === "string"
+              ? item.name
+              : "";
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        merged.push(typeof item.id === "string" ? item : { ...item, id });
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * Merge unique `/v1/models` entries across all up pool members in stable
+   * `POOL_MEMBERS` order so discovery does not flap with per-member load when
+   * boxes temporarily serve different models during a swap.
+   */
+  private static async handlePoolModels(res: Response, originalPath: string): Promise<void> {
+    const eligible = POOL_MEMBERS.filter((m) => !poolMemberDown(m));
+    const targets = eligible.length > 0 ? eligible : [...POOL_MEMBERS];
+    const results = await Promise.all(
+      targets.map((member) => this.fetchPoolMemberModels(member, originalPath)),
+    );
+    const responding = results.filter(
+      (r): r is { member: PoolMember; items: Record<string, unknown>[] } => r !== null,
+    );
+    if (responding.length === 0) {
+      res.status(502).json({
+        error: `vllm-shim upstream failure: no pool member answered ${originalPath}`,
+      });
+      return;
+    }
+    const data = this.mergePoolModelItems(responding);
+    res.setHeader("x-pool-box", responding.map((r) => r.member.ip).join(","));
+    res.setHeader("Content-Type", "application/json");
+    res.status(200).json({ object: "list", data });
+  }
+
   /**
    * Serve one request from the shared local pool (`gold-spark` + `dell2`).
    *
-   * The member is chosen per request by `selectPoolMember` (lowest
-   * running+waiting plus this shim's in-flight count, with session affinity),
-   * and only boxes that pass the two-strike liveness probe and serve the same
-   * model id are eligible (or the pinned box when `x-pool-prefer-member` is
-   * set). When every member is out of rotation the least recently failed one is
-   * still tried. A request is retried once on the other candidate only when the
-   * first fetch rejected before a response arrived; anything the upstream
-   * accepted is never replayed.
+   * Unpinned `GET /v1/models` merges unique live models across up pool members
+   * (see `handlePoolModels`). All other requests — and `GET /v1/models` when
+   * `x-pool-prefer-member` explicitly pins a member — choose a member via
+   * `selectPoolMember` (lowest running+waiting plus this shim's in-flight
+   * count, with session affinity), and only boxes that pass the two-strike
+   * liveness probe and serve the same model id are eligible. When every member
+   * is out of rotation the least recently failed one is still tried. A request
+   * is retried once on the other candidate only when the first fetch rejected
+   * before a response arrived; anything the upstream accepted is never
+   * replayed.
    */
   private static async handlePool(req: Request, res: Response, originalPath: string): Promise<void> {
     const basePath = originalPath.split("?")[0];
+    if (
+      req.method === "GET" &&
+      basePath === "/v1/models" &&
+      !extractPreferredMember({ headers: req.headers })
+    ) {
+      await this.handlePoolModels(res, originalPath);
+      return;
+    }
     const preparedBody = await this.prepareProxyBody(req, res, basePath);
     if (preparedBody.handled) return;
 

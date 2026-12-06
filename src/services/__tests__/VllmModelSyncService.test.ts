@@ -3,7 +3,12 @@ import { bootstrapLocalEnvironment } from "../../bootstrap.ts";
 
 bootstrapLocalEnvironment();
 
-const { VllmModelSyncService, isEmbeddingModel } = await import("../VllmModelSyncService.ts");
+const {
+  VllmModelSyncService,
+  isEmbeddingModel,
+  scoreLargeModel,
+  scoreGeneralModel,
+} = await import("../VllmModelSyncService.ts");
 const { default: SettingsService } = await import("../SettingsService.ts");
 type SettingsData = import("../SettingsService.ts").SettingsData;
 
@@ -178,6 +183,66 @@ describe("VllmModelSyncService.isEmbeddingModel — generation-role exclusion gu
   it("handles empty/undefined model names safely", () => {
     expect(isEmbeddingModel("", "embeddinggemma")).toBe(false);
     expect(isEmbeddingModel(undefined as unknown as string, "")).toBe(false);
+  });
+});
+
+describe("VllmModelSyncService scoring tiers — DeepSeek, Inkling, GLM, and size/context hints", () => {
+  it("ranks DeepSeek, Inkling, and GLM above smaller Qwen4-35B for large roles instead of tying at 10", () => {
+    const deepseek = scoreLargeModel("DeepSeek-V4.1-Flash-1017");
+    const inkling = scoreLargeModel("Inkling-2-Small");
+    const glm = scoreLargeModel("GLM-5.3-Flash");
+    const qwen4 = scoreLargeModel("Qwen4-35B-A3B-NVFP4");
+    const qwen3 = scoreLargeModel("cyankiwi/Qwen3.6-35B-A3B-AWQ-4bit");
+    const gemma = scoreLargeModel("google/gemma-4-26B-A4B-it");
+    const minimax = scoreLargeModel("cyankiwi/MiniMax-M2.7-AWQ-4bit");
+    const unknown = scoreLargeModel("custom-unknown-model");
+
+    expect(deepseek).toBeGreaterThan(inkling);
+    expect(inkling).toBeGreaterThan(glm);
+    expect(glm).toBeGreaterThan(qwen4);
+    expect(qwen4).toBeGreaterThan(qwen3);
+    expect(qwen3).toBeGreaterThan(gemma);
+    expect(gemma).toBeGreaterThan(minimax);
+    expect(minimax).toBeGreaterThan(unknown);
+    expect(unknown).toBe(10);
+    expect(scoreLargeModel("embeddinggemma")).toBe(60);
+  });
+
+  it("ranks DeepSeek, GLM, and Inkling above Qwen4-35B for general roles while preserving minimax > gemma > qwen", () => {
+    const minimax = scoreGeneralModel("cyankiwi/MiniMax-M2.7-AWQ-4bit");
+    const gemma = scoreGeneralModel("google/gemma-4-26B-A4B-it");
+    const deepseek = scoreGeneralModel("DeepSeek-V4.1-Flash-1017");
+    const glm = scoreGeneralModel("GLM-5.3-Flash");
+    const inkling = scoreGeneralModel("Inkling-2-Small");
+    const qwen4 = scoreGeneralModel("Qwen4-35B-A3B-NVFP4");
+
+    expect(minimax).toBeGreaterThan(gemma);
+    expect(gemma).toBeGreaterThan(deepseek);
+    expect(deepseek).toBeGreaterThan(glm);
+    expect(glm).toBeGreaterThan(inkling);
+    expect(inkling).toBeGreaterThan(qwen4);
+  });
+
+  it("prefers larger declared parameter counts and context hints within the same tier", () => {
+    expect(scoreLargeModel("Qwen3.6-122B-A10B-NVFP4")).toBeGreaterThan(
+      scoreLargeModel("Qwen4-35B-A3B-NVFP4"),
+    );
+    expect(scoreLargeModel("Qwen4-35B-A3B-NVFP4")).toBeGreaterThan(scoreLargeModel("Qwen3-8B"));
+    expect(scoreLargeModel("DeepSeek-V3-671B-FP8")).toBeGreaterThan(
+      scoreLargeModel("DeepSeek-R1-70B"),
+    );
+    expect(scoreLargeModel("DeepSeek-R1-70B")).toBeGreaterThan(
+      scoreLargeModel("DeepSeek-V4.1-Flash-1017"),
+    );
+    expect(scoreLargeModel("Inkling-2-Small-524K")).toBeGreaterThan(
+      scoreLargeModel("Inkling-2-Small-128K"),
+    );
+    expect(scoreLargeModel("Inkling-2-Small-128K")).toBeGreaterThan(
+      scoreLargeModel("Inkling-2-Small"),
+    );
+    expect(scoreLargeModel("Qwen4-35B-1M-ctx")).toBeGreaterThan(
+      scoreLargeModel("Qwen4-35B-256k"),
+    );
   });
 });
 

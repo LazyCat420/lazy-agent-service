@@ -2,6 +2,7 @@ import logger from "../utils/logger.ts";
 import SettingsService, { SettingsData } from "./SettingsService.ts";
 import { getInstancesByType } from "../providers/instance-registry.ts";
 import { getProvider } from "../providers/index.ts";
+import { declaredBillionParameters } from "../platform/models/ModelProfiles.ts";
 
 const CHECK_INTERVAL_MS = 30_000; // Check every 30 seconds
 
@@ -37,21 +38,68 @@ export function isEmbeddingModel(
   return false;
 }
 
-function scoreLargeModel(modelName: string): number {
-  const lower = modelName.toLowerCase();
-  if (lower.includes("qwen3.6") || lower.includes("qwen3")) return 100;
-  if (lower.includes("qwen")) return 80;
-  if (lower.includes("gemma")) return 60;
-  if (lower.includes("minimax")) return 40;
-  return 10;
+const LARGE_MODEL_TIERS: ReadonlyArray<readonly [RegExp, number]> = [
+  [/deepseek/, 140],
+  [/inkling/, 130],
+  [/(?:^|[^a-z0-9])glm/, 120],
+  [/qwen4/, 101],
+  [/qwen3/, 100],
+  [/qwen/, 80],
+  [/gemma/, 60],
+  [/minimax/, 40],
+];
+
+const GENERAL_MODEL_TIERS: ReadonlyArray<readonly [RegExp, number]> = [
+  [/minimax/, 140],
+  [/gemma/, 120],
+  [/deepseek/, 105],
+  [/(?:^|[^a-z0-9])glm/, 95],
+  [/inkling/, 85],
+  [/qwen/, 60],
+];
+
+function extractContextHintK(modelName: string): number {
+  const kMatch = /(?:^|[-_:/.])(\d+)k(?:ctx)?(?:\b|[-_])/i.exec(modelName);
+  if (kMatch) {
+    const k = Number(kMatch[1]);
+    if (k >= 4 && k <= 2048) return k;
+  }
+  const mMatch = /(?:^|[-_:/.])(\d+)m-?ctx(?:\b|[-_])/i.exec(modelName);
+  if (mMatch) {
+    const m = Number(mMatch[1]);
+    if (m >= 1 && m <= 16) return m * 1024;
+  }
+  return 0;
 }
 
-function scoreGeneralModel(modelName: string): number {
+/**
+ * Bounded [0, 15] tie-breaker bonus rewarding larger declared parameter counts
+ * (e.g. 122B > 35B > 8B) and context hints (e.g. 524K > 128K) within a tier.
+ */
+function modelSizeContextBonus(modelName: string): number {
+  const paramsB = declaredBillionParameters(modelName) ?? 0;
+  const ctxK = extractContextHintK(modelName);
+  const paramBonus = paramsB > 0 ? Math.min(12, Math.log2(paramsB + 1) * 1.25) : 0;
+  const ctxBonus = ctxK > 0 ? Math.min(3, Math.log2(ctxK / 2) * 0.3) : 0;
+  return Math.round((paramBonus + ctxBonus) * 100) / 100;
+}
+
+function scoreModelByTier(
+  modelName: string,
+  tiers: ReadonlyArray<readonly [RegExp, number]>,
+): number {
   const lower = modelName.toLowerCase();
-  if (lower.includes("minimax")) return 100;
-  if (lower.includes("gemma")) return 80;
-  if (lower.includes("qwen")) return 60;
-  return 10;
+  const match = tiers.find(([pattern]) => pattern.test(lower));
+  const base = match ? match[1] : 10;
+  return base + modelSizeContextBonus(modelName);
+}
+
+export function scoreLargeModel(modelName: string): number {
+  return scoreModelByTier(modelName, LARGE_MODEL_TIERS);
+}
+
+export function scoreGeneralModel(modelName: string): number {
+  return scoreModelByTier(modelName, GENERAL_MODEL_TIERS);
 }
 
 // This service IS the gateway now (lazy-agent-service on :5591), so healed

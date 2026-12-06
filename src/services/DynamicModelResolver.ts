@@ -48,13 +48,15 @@ export function normalizeLocalModelId(
     const extra = longer.slice(base.length + 1);
     return extra.length > 0 && !extra.includes("-") && !extra.includes("/");
   };
-  const variants = servedIds.filter(
-    (served) =>
-      differsBySingleSegment(modelId, served) ||
-      differsBySingleSegment(served, modelId),
+  const variants = new Set(
+    servedIds.filter(
+      (served) =>
+        differsBySingleSegment(modelId, served) ||
+        differsBySingleSegment(served, modelId),
+    ),
   );
-  if (variants.length !== 1) return modelId;
-  const served = variants[0];
+  if (variants.size !== 1) return modelId;
+  const [served] = variants;
   logger.warn(
     `[DynamicModelResolver] normalizeLocalModelId: rewriting requested model id "${modelId}" to served id "${served}"`,
     { requested: modelId, served, servedIds: [...servedIds] },
@@ -323,6 +325,20 @@ export class DynamicModelResolver {
       : null;
   }
 
+  /** Return the requested model only when this host serves it; otherwise its first live model. */
+  private static pickServedModel(
+    host: HostModelStatus,
+    normalizedRequestedModel: string | undefined,
+  ): string {
+    if (normalizedRequestedModel && host.models.includes(normalizedRequestedModel)) {
+      return normalizedRequestedModel;
+    }
+    if (host.models.length > 0) {
+      return host.models[0];
+    }
+    return normalizedRequestedModel || "default-model";
+  }
+
   /** Single online box: it does every job. */
   private static resolveSingleHost(
     onlineHosts: HostModelStatus[],
@@ -331,7 +347,7 @@ export class DynamicModelResolver {
     const single = onlineHosts[0];
     return {
       provider: single.instanceId,
-      model: normalizedRequestedModel || single.models[0] || "default-model",
+      model: this.pickServedModel(single, normalizedRequestedModel),
     };
   }
 
@@ -349,13 +365,13 @@ export class DynamicModelResolver {
     if (preferredHost && preferredHost.models.length > 0) {
       return {
         provider: preferredInstanceId,
-        model: normalizedRequestedModel || preferredHost.models[0],
+        model: this.pickServedModel(preferredHost, normalizedRequestedModel),
       };
     }
     return null;
   }
 
-  /** The first allowed provider that is online with models. */
+  /** The first allowed provider that is online with models (or first candidate when unrestricted). */
   private static resolveAllowedProvider(
     allowedProviders: string[],
     onlineHosts: HostModelStatus[],
@@ -366,7 +382,16 @@ export class DynamicModelResolver {
       if (host && host.models.length > 0) {
         return {
           provider: provId,
-          model: normalizedRequestedModel || host.models[0],
+          model: this.pickServedModel(host, normalizedRequestedModel),
+        };
+      }
+    }
+    if (allowedProviders.length === 0) {
+      const firstOnline = onlineHosts.find((h) => h.models.length > 0);
+      if (firstOnline) {
+        return {
+          provider: firstOnline.instanceId,
+          model: this.pickServedModel(firstOnline, normalizedRequestedModel),
         };
       }
     }
@@ -374,11 +399,37 @@ export class DynamicModelResolver {
   }
 
   /**
-   * Allowed local providers for auxiliary (side-task) resolution. Auxiliary
-   * jobs run on the same local boxes as the main chain, just resolved
-   * independently so a web Q&A failure can never destabilize vision or chat.
+   * Fallback allowed local providers for auxiliary (side-task) resolution when
+   * the instance registry has no registered non-embedding vLLM boxes.
    */
-  private static readonly AUX_ALLOWED_PROVIDERS = ["vllm", "vllm-2"];
+  private static readonly DEFAULT_AUX_ALLOWED_PROVIDERS = ["vllm", "vllm-2"];
+
+  private static isEmbedderInstance(
+    inst: { id: string; baseUrl?: string; nickname?: string },
+    statuses: readonly HostModelStatus[],
+  ): boolean {
+    const label = `${inst.id} ${inst.nickname ?? ""} ${inst.baseUrl ?? ""}`.toLowerCase();
+    if (/embed/.test(label) || label.includes("jetson-2")) return true;
+    const host = statuses.find((h) => h.instanceId === inst.id);
+    return Boolean(host && host.models.length > 0 && host.models.every((m) => /embed/i.test(m)));
+  }
+
+  /**
+   * Allowed local providers for auxiliary (side-task) resolution, derived
+   * dynamically from the registered vLLM instances (including `vllm-4`/`vllm-5`
+   * when configured) while excluding embedding-only instances.
+   */
+  private static getAuxAllowedProviders(): string[] {
+    const instances = getInstancesByType("vllm");
+    if (!Array.isArray(instances) || instances.length === 0) {
+      return [...this.DEFAULT_AUX_ALLOWED_PROVIDERS];
+    }
+    const statuses = this.getCachedLiveHosts();
+    const ids = instances
+      .filter((inst) => !this.isEmbedderInstance(inst, statuses))
+      .map((inst) => inst.id);
+    return ids.length > 0 ? ids : [...this.DEFAULT_AUX_ALLOWED_PROVIDERS];
+  }
 
   /**
    * Capability → role mapping for the existing role-tiering logic in
@@ -432,12 +483,14 @@ export class DynamicModelResolver {
       const envProvider = process.env[`AUX_${capUpper}_PROVIDER`];
       const envModel = process.env[`AUX_${capUpper}_MODEL`] || undefined;
 
+      const auxAllowedProviders = this.getAuxAllowedProviders();
+
       // Tier 2 + 3 (and env tier 1, passed as request hints): the existing
       // resolver gracefully falls through when a requested provider is
       // offline or a requested model isn't served.
       const resolved = this.resolveProviderAndModel(
         this.AUX_CAPABILITY_ROLE[capability],
-        this.AUX_ALLOWED_PROVIDERS,
+        auxAllowedProviders,
         envModel,
         envProvider,
       );
@@ -446,7 +499,7 @@ export class DynamicModelResolver {
       // (env-explicit models from tier 1 already took effect above).
       if (capability === "vision" && !envModel) {
         const statuses = this.getCachedLiveHosts();
-        for (const provId of this.AUX_ALLOWED_PROVIDERS) {
+        for (const provId of auxAllowedProviders) {
           const host = statuses.find((h) => h.online && h.instanceId === provId);
           const visionModel = host?.models.find((m) => this.isVisionModel(m));
           if (host && visionModel) {

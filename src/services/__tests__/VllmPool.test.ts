@@ -25,6 +25,7 @@ import { VllmShimService } from "../vllm/VllmShimService.js";
 import {
   buildPoolMembers,
   clearPoolCaches,
+  markPoolMemberDown,
   parsePoolGauges,
   pickPoolModel,
   poolMemberDown,
@@ -43,6 +44,7 @@ const MODEL = "DeepSeek-V4.1-Flash-1017";
 interface BoxSim {
   up?: boolean;
   model?: string;
+  models?: string[];
   running?: number;
   waiting?: number;
   chatFails?: boolean;
@@ -112,7 +114,8 @@ function installFetch(sims: Record<string, BoxSim>) {
       }
       if (sim.up === false) throw new TypeError("fetch failed");
       if (sim.modelsDiesMidBody) return dyingBodyResponse();
-      return jsonResponse({ object: "list", data: [{ id: sim.model ?? MODEL }] });
+      const ids = sim.models ?? [sim.model ?? MODEL];
+      return jsonResponse({ object: "list", data: ids.map((id) => ({ id, object: "model" })) });
     }
     if (path.startsWith("/metrics")) {
       if (sim.modelsHangs) {
@@ -624,6 +627,95 @@ describe("review fixes (QP-1..QP-6)", () => {
 
     await send(chatRequest("real-chat"));
     expect(servedTotal()).toBe(1);
+  });
+
+  it("merges unique live models across up pool members without flapping on load", async () => {
+    installFetch({
+      [D37]: { models: ["Qwen4-35B-A3B-NVFP4", "gliner"], running: 8 },
+      [D131]: { models: ["DeepSeek-V4.1-Flash-1017", "Qwen4-35B-A3B-NVFP4"], running: 0 },
+    });
+    const first = await send({
+      originalUrl: "/vllm-shim/qwen/v1/models",
+      method: "GET",
+      headers: {},
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["x-pool-box"]).toBe("10.0.0.37,10.0.0.131");
+    expect(JSON.parse(first.output)).toEqual({
+      object: "list",
+      data: [
+        { id: "Qwen4-35B-A3B-NVFP4", object: "model" },
+        { id: "DeepSeek-V4.1-Flash-1017", object: "model" },
+      ],
+    });
+
+    // Flipping load between members keeps the exact same merged OpenAI list order.
+    installFetch({
+      [D37]: { models: ["Qwen4-35B-A3B-NVFP4"], running: 0 },
+      [D131]: { models: ["DeepSeek-V4.1-Flash-1017"], running: 8 },
+    });
+    const second = await send({
+      originalUrl: "/vllm-shim/qwen/v1/models",
+      method: "GET",
+      headers: {},
+    });
+    expect(second.statusCode).toBe(200);
+    expect(JSON.parse(second.output)).toEqual({
+      object: "list",
+      data: [
+        { id: "Qwen4-35B-A3B-NVFP4", object: "model" },
+        { id: "DeepSeek-V4.1-Flash-1017", object: "model" },
+      ],
+    });
+  });
+
+  it("returns only the pinned member's /v1/models when x-pool-prefer-member is set", async () => {
+    installFetch({
+      [D37]: { model: "Qwen4-35B-A3B-NVFP4", running: 0 },
+      [D131]: { model: "DeepSeek-V4.1-Flash-1017", running: 5 },
+    });
+    const pinned = await send({
+      originalUrl: "/vllm-shim/qwen/v1/models",
+      method: "GET",
+      headers: { "x-pool-prefer-member": "dell1" },
+    });
+    expect(pinned.statusCode).toBe(200);
+    expect(pinned.headers["x-pool-box"]).toBe("10.0.0.131");
+    expect(JSON.parse(pinned.output)).toEqual({
+      object: "list",
+      data: [{ id: "DeepSeek-V4.1-Flash-1017", object: "model" }],
+    });
+  });
+
+  it("skips cooled-down pool members on merged /v1/models and returns 502 when all fail", async () => {
+    const fetchMock = installFetch({
+      [D37]: { model: "Qwen4-35B-A3B-NVFP4" },
+      [D131]: { model: "DeepSeek-V4.1-Flash-1017" },
+    });
+    markPoolMemberDown("dell2");
+    const partial = await send({
+      originalUrl: "/vllm-shim/qwen/v1/models",
+      method: "GET",
+      headers: {},
+    });
+    expect(partial.statusCode).toBe(200);
+    expect(partial.headers["x-pool-box"]).toBe("10.0.0.131");
+    expect(JSON.parse(partial.output)).toEqual({
+      object: "list",
+      data: [{ id: "DeepSeek-V4.1-Flash-1017", object: "model" }],
+    });
+    expect(fetchMock.mock.calls.some((call) => String(call[0]).startsWith(`${D37}/v1/models`))).toBe(
+      false,
+    );
+
+    resetPoolState();
+    installFetch({ [D37]: { up: false }, [D131]: { up: false } });
+    const allDown = await send({
+      originalUrl: "/vllm-shim/qwen/v1/models",
+      method: "GET",
+      headers: {},
+    });
+    expect(allDown.statusCode).toBe(502);
   });
 
   it("pins to x-pool-prefer-member when healthy and sets x-pool-fallback when preferred member is down", async () => {

@@ -336,9 +336,10 @@ describe("DynamicModelResolver.queryLiveHosts", () => {
     expect(
       DynamicModelResolver.isModelAllowedForProfile("GLM-5.3-Flash-EXL3", ["vllm-2"], "analyst"),
     ).toEqual({ allowed: true, hostInstance: "vllm-2" });
+    // Stale unserved model falls back to the chosen host's live served model (host.models[0]).
     expect(DynamicModelResolver.resolveProviderAndModel("analyst", ["vllm-2"], "other")).toEqual({
       provider: "vllm-2",
-      model: "other",
+      model: "GLM-5.3-Flash-EXL3-TF",
     });
   });
 

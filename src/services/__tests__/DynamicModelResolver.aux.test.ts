@@ -10,6 +10,15 @@
  * same stub the existing resolver tests use — no network probes run.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+
+const getInstancesByTypeMock = vi.hoisted(() =>
+  vi.fn(() => [] as Array<{ id: string; baseUrl?: string; nickname?: string }>),
+);
+
+vi.mock("../../providers/instance-registry.ts", () => ({
+  getInstancesByType: getInstancesByTypeMock,
+}));
+
 import {
   DynamicModelResolver,
   normalizeLocalModelId,
@@ -52,6 +61,7 @@ describe("resolveAuxModel", () => {
   let cleanupEnv: (() => void) | null = null;
 
   beforeEach(() => {
+    getInstancesByTypeMock.mockReturnValue([]);
     DynamicModelResolver.setMockStatuses([jetson, goldSpark]);
   });
 
@@ -223,7 +233,7 @@ describe("normalizeLocalModelId single-segment guard", () => {
     );
     // Shared prefix that is not a whole `-` segment: different model.
     expect(normalizeLocalModelId("Qwen3", ["Qwen3.8-Flash-Next"])).toBe("Qwen3");
-    // Two single-suffix candidates stay ambiguous → unchanged.
+    // Two distinct single-suffix candidates stay ambiguous → unchanged.
     expect(
       normalizeLocalModelId("GLM-5.3-Flash-EXL3", [
         "GLM-5.3-Flash-EXL3-TF",
@@ -231,5 +241,151 @@ describe("normalizeLocalModelId single-segment guard", () => {
       ]),
     ).toBe("GLM-5.3-Flash-EXL3");
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates identical single-segment variants served across multiple boxes", () => {
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    expect(
+      normalizeLocalModelId("GLM-5.3-Flash-EXL3", [
+        "GLM-5.3-Flash-EXL3-TF",
+        "GLM-5.3-Flash-EXL3-TF",
+      ]),
+    ).toBe("GLM-5.3-Flash-EXL3-TF");
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    DynamicModelResolver.setMockStatuses([
+      { ...jetson, models: ["GLM-5.3-Flash-EXL3-TF"] },
+      { ...goldSpark, models: ["GLM-5.3-Flash-EXL3-TF"] },
+    ]);
+    try {
+      expect(
+        DynamicModelResolver.resolveProviderAndModel(
+          "analyst",
+          ["vllm", "vllm-2"],
+          "GLM-5.3-Flash-EXL3",
+        ),
+      ).toEqual({ provider: "vllm", model: "GLM-5.3-Flash-EXL3-TF" });
+    } finally {
+      DynamicModelResolver.setMockStatuses(null);
+    }
+  });
+});
+
+describe("DynamicModelResolver dynamic swap resilience (W6)", () => {
+  const poolA: HostModelStatus = {
+    instanceId: "vllm-4",
+    baseUrl: "http://10.0.0.16:5591/vllm-shim/qwen",
+    nickname: "Local pool A",
+    models: ["DeepSeek-V4.1-Flash-1017", "qwen3-vl-32b"],
+    online: true,
+  };
+  const poolB: HostModelStatus = {
+    instanceId: "vllm-5",
+    baseUrl: "http://10.0.0.16:5591/vllm-shim/qwen",
+    nickname: "Local pool B",
+    models: ["Inkling-2-Small"],
+    online: true,
+  };
+  const embedHost: HostModelStatus = {
+    instanceId: "vllm-3",
+    baseUrl: "http://10.0.0.16:5591/vllm-shim/jetson-2",
+    nickname: "Jetson Embed",
+    models: ["embeddinggemma"],
+    online: true,
+  };
+  let cleanupEnv: (() => void) | null = null;
+
+  beforeEach(() => {
+    getInstancesByTypeMock.mockReturnValue([]);
+  });
+
+  afterEach(() => {
+    DynamicModelResolver.setMockStatuses(null);
+    cleanupEnv?.();
+    cleanupEnv = null;
+  });
+
+  it("returns host.models[0] instead of a stale unserved model on single, role-preferred, allowed, and aux paths", () => {
+    // Single online host
+    DynamicModelResolver.setMockStatuses([goldSpark]);
+    expect(
+      DynamicModelResolver.resolveProviderAndModel("analyst", ["vllm-2"], "stale-swapped-out"),
+    ).toEqual({ provider: "vllm-2", model: "llama-3.1-nemotron-70b-instruct" });
+
+    // Role-preferred host (light -> vllm, large -> vllm-2)
+    DynamicModelResolver.setMockStatuses([jetson, goldSpark]);
+    expect(
+      DynamicModelResolver.resolveProviderAndModel("summarizer", ["vllm", "vllm-2"], "stale-swapped-out"),
+    ).toEqual({ provider: "vllm", model: "qwen3-vl-8b" });
+    expect(
+      DynamicModelResolver.resolveProviderAndModel("analyst", ["vllm", "vllm-2"], "stale-swapped-out"),
+    ).toEqual({ provider: "vllm-2", model: "llama-3.1-nemotron-70b-instruct" });
+
+    // Allowed-provider fallback (non-vllm/vllm-2 hosts)
+    DynamicModelResolver.setMockStatuses([poolA, poolB]);
+    expect(
+      DynamicModelResolver.resolveProviderAndModel("analyst", ["vllm-4", "vllm-5"], "stale-swapped-out"),
+    ).toEqual({ provider: "vllm-4", model: "DeepSeek-V4.1-Flash-1017" });
+
+    // resolveAuxModel with stale env model
+    DynamicModelResolver.setMockStatuses([jetson, goldSpark]);
+    cleanupEnv = withEnv({ AUX_WEB_MODEL: "stale-swapped-out" });
+    expect(DynamicModelResolver.resolveAuxModel("web")).toEqual({
+      provider: "vllm",
+      model: "qwen3-vl-8b",
+    });
+  });
+
+  it("derives aux allowed providers dynamically from vllm registry while excluding embedders", () => {
+    getInstancesByTypeMock.mockReturnValue([
+      { id: "vllm", baseUrl: "http://10.0.0.30:8000", nickname: "Jetson" },
+      { id: "vllm-2", baseUrl: "http://10.0.0.141:8000", nickname: "Gold Spark" },
+      { id: "vllm-3", baseUrl: "http://10.0.0.16:5591/vllm-shim/jetson-2", nickname: "Jetson Embed" },
+      { id: "vllm-4", baseUrl: "http://10.0.0.16:5591/vllm-shim/qwen", nickname: "Local pool A" },
+      { id: "vllm-5", baseUrl: "http://10.0.0.16:5591/vllm-shim/qwen", nickname: "Local pool B" },
+    ]);
+    DynamicModelResolver.setMockStatuses([
+      { ...jetson, online: false },
+      { ...goldSpark, online: false },
+      embedHost,
+      poolA,
+      poolB,
+    ]);
+
+    expect(DynamicModelResolver.resolveAuxModel("web")).toEqual({
+      provider: "vllm-4",
+      model: "DeepSeek-V4.1-Flash-1017",
+    });
+    expect(DynamicModelResolver.resolveAuxModel("vision")).toEqual({
+      provider: "vllm-4",
+      model: "qwen3-vl-32b",
+    });
+  });
+
+  it("excludes embedding-only instances detected via cached models and falls back to [vllm, vllm-2] when none remain", () => {
+    getInstancesByTypeMock.mockReturnValue([
+      { id: "vllm-3", baseUrl: "http://10.0.0.30:8001", nickname: "Aux Box" },
+    ]);
+    DynamicModelResolver.setMockStatuses([
+      { ...embedHost, baseUrl: "http://10.0.0.30:8001", nickname: "Aux Box" },
+      goldSpark,
+    ]);
+
+    expect(DynamicModelResolver.resolveAuxModel("compression")).toEqual({
+      provider: "vllm-2",
+      model: "llama-3.1-nemotron-70b-instruct",
+    });
+  });
+
+  it("falls back to candidateHosts[0] instead of offline vllm-2 when allowedProviders is empty", () => {
+    DynamicModelResolver.setMockStatuses([poolA, poolB]);
+    expect(DynamicModelResolver.resolveProviderAndModel("analyst", [])).toEqual({
+      provider: "vllm-4",
+      model: "DeepSeek-V4.1-Flash-1017",
+    });
+    expect(DynamicModelResolver.resolveProviderAndModel("analyst", [], "stale-swapped-out")).toEqual({
+      provider: "vllm-4",
+      model: "DeepSeek-V4.1-Flash-1017",
+    });
   });
 });
