@@ -17,7 +17,7 @@ export interface ThinkTagChunk {
 const OPEN_THINK_TAG = "<think>";
 const CLOSE_THINK_TAG = "</think>";
 const ORPHAN_LEADING_THINK_RE = /^([\s\S]*?)<\/think>\s*/i;
-const DEFAULT_ORPHAN_THINK_PROBE_CHARS = 16_384;
+export const DEFAULT_ORPHAN_THINK_PROBE_CHARS = 0;
 
 export interface ThinkTagParserOptions {
   /**

@@ -111,8 +111,8 @@ describe("ThinkTagParser (streaming)", () => {
     ]);
   });
 
-  it("buffers multi-chunk orphan leading reasoning until </think> so nothing leaks as text", () => {
-    const parser = new ThinkTagParser();
+  it("buffers multi-chunk orphan leading reasoning when orphanThinkProbeChars is enabled", () => {
+    const parser = new ThinkTagParser({ orphanThinkProbeChars: 16_384 });
     expect(parser.feed("reason")).toEqual([]);
     expect(parser.feed("ing step 2")).toEqual([]);
     expect(parser.feed("</thi")).toEqual([]);
@@ -125,7 +125,7 @@ describe("ThinkTagParser (streaming)", () => {
   });
 
   it("flushes short tagless text cleanly and stops buffering once probe limit is reached", () => {
-    const shortParser = new ThinkTagParser();
+    const shortParser = new ThinkTagParser({ orphanThinkProbeChars: 16_384 });
     expect(shortParser.feed("Hello")).toEqual([]);
     expect(shortParser.feed(" world")).toEqual([]);
     expect(shortParser.flush()).toEqual([{ type: "text", content: "Hello world" }]);
@@ -136,7 +136,7 @@ describe("ThinkTagParser (streaming)", () => {
     expect(bounded.feed("!")).toEqual([{ type: "text", content: "!" }]);
     expect(bounded.flush()).toEqual([]);
 
-    const immediate = new ThinkTagParser({ orphanThinkProbeChars: 0 });
+    const immediate = new ThinkTagParser();
     expect(immediate.feed("Hello")).toEqual([{ type: "text", content: "Hello" }]);
     expect(immediate.flush()).toEqual([]);
   });
