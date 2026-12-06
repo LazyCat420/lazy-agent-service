@@ -213,9 +213,19 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
   };
   return {
     running:
-      family(["tensorfold:num_requests_running", "vllm:num_requests_running", "sglang:num_running_reqs"]) ?? 0,
+      family([
+        "tensorfold:requests_running",
+        "tensorfold:num_requests_running",
+        "vllm:num_requests_running",
+        "sglang:num_running_reqs",
+      ]) ?? 0,
     waiting:
-      family(["tensorfold:num_requests_waiting", "vllm:num_requests_waiting", "sglang:num_queue_reqs"]) ?? 0,
+      family([
+        "tensorfold:requests_waiting",
+        "tensorfold:num_requests_waiting",
+        "vllm:num_requests_waiting",
+        "sglang:num_queue_reqs",
+      ]) ?? 0,
   };
 }
 

@@ -223,10 +223,21 @@ beforeEach(() => resetPoolState());
 afterEach(() => vi.unstubAllGlobals());
 
 describe("parsePoolGauges", () => {
-  it("reads the TensorFold gauge family the Dells expose", () => {
+  it("reads the TensorFold gauge family the Dells actually expose", () => {
+    // Live scrape from 10.0.0.37 (DeepSeek-V4.1-Flash-1017, TensorFold TP=2).
     const text = [
-      "# HELP tensorfold:num_requests_running Requests in prefill or decode.",
-      "# TYPE tensorfold:num_requests_running gauge",
+      "# HELP tensorfold:requests_running Requests in prefill or decode.",
+      "# TYPE tensorfold:requests_running gauge",
+      "tensorfold:requests_running 4",
+      "# HELP tensorfold:requests_waiting Requests queued before admission.",
+      "# TYPE tensorfold:requests_waiting gauge",
+      "tensorfold:requests_waiting 6",
+    ].join("\n");
+    expect(parsePoolGauges(text)).toEqual({ running: 4, waiting: 6 });
+  });
+
+  it("keeps the legacy tensorfold:num_requests_* alias working", () => {
+    const text = [
       "tensorfold:num_requests_running 2",
       "tensorfold:num_requests_waiting 3",
     ].join("\n");
