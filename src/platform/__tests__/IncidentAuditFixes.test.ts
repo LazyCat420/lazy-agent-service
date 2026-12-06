@@ -384,6 +384,9 @@ describe("DeterministicVerifiers.verifyCompletionClaim tightening & vacuous-pass
     "The fund deployed cash into short-term Treasuries.",
     "Margins should rebuild over H2 as inventory normalizes.",
     "Capital deployment succeeded in lifting return on equity.",
+    "Cash was deployed successfully into short-term Treasuries.",
+    "Capital was deployed live across short-duration bonds.",
+    "Reserves deployment succeeded in stabilizing yield.",
     "We compiled a report summarizing Q4 guidance.",
   ])("does not falsely trigger on financial/trading prose: %s", (prose) => {
     const res = DeterministicVerifiers.verifyCompletionClaim(prose, []);
@@ -400,6 +403,8 @@ describe("DeterministicVerifiers.verifyCompletionClaim tightening & vacuous-pass
     ["Deployment succeeded cleanly.", /deployment execution evidence/],
     ["Deployed the service to the host.", /deployment execution evidence/],
     ["Changes were deployed to production.", /deployment execution evidence/],
+    ["The service was deployed successfully.", /deployment execution evidence/],
+    ["Deployed successfully to production.", /deployment execution evidence/],
     ["All tests passed.", /test execution evidence/],
   ])("still fails genuine coding claim '%s' without matching tool_execution span", (claim, pattern) => {
     const res = DeterministicVerifiers.verifyCompletionClaim(claim, [readSpan]);

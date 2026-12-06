@@ -16,8 +16,22 @@ export interface CompletionClaimOptions {
 
 const TESTS_CLAIM_RE =
   /\btests?(\s+\w+)?\s+(?:passed|succeeded|green|ok|passing)\b|\btests?\s+pass\b/i;
-const DEPLOY_CLAIM_RE =
-  /(?<!\b(?:capital|cash|funds|fund|liquidity|credit|asset|equity|debt|portfolio)\s+)\bdeployment\s+(?:succeeded|passed|completed?|finished|successful|verified|is\s+(?:live|complete|done|healthy|up|running))\b|\bdeployed\s+(?:successfully|live|to\s+(?:prod(?:uction)?|staging|dev(?:elopment)?|nas|synology|docker|live|cluster|server|the\s+(?:nas|server|cluster|cloud|host|container))|(?:the\s+|a\s+new\s+|updated\s+)?(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|site|docs|release|build|image|package|version|fix|patch|update|changes?|code|branch|hotfix|bot|pipeline))\b|\b(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|release|build|image|package|fix|patch|update|changes?|code|hotfix)\s+(?:has\s+been|was|is|are|were)\s+deployed\b|\bnpm\s+run\s+deploy\s+(?:succeeded|passed|completed?|finished)\b/i;
+const DEPLOY_SUBJECT =
+  "(?:service|container|app|application|api|server|client|frontend|backend|worker|stack|site|docs|release|build|image|package|version|fix|patch|update|changes?|code|branch|hotfix|bot|pipeline)";
+const DEPLOY_TARGET =
+  "(?:prod(?:uction)?|staging|dev(?:elopment)?|nas|synology|docker|live|cluster|server|the\\s+(?:nas|server|cluster|cloud|host|container))";
+const FINANCIAL_DEPLOY_NOUN =
+  "(?:capital|cash|funds|fund|liquidity|credit|assets?|equity|debt|portfolio|reserves?|proceeds|treasuries|bonds?)";
+const DEPLOY_CLAIM_RE = new RegExp(
+  [
+    `(?<!\\b${FINANCIAL_DEPLOY_NOUN}\\s+)\\bdeployment\\s+(?:succeeded|passed|completed?|finished|successful|verified|is\\s+(?:live|complete|done|healthy|up|running))\\b`,
+    `\\bdeployed\\s+(?:(?:successfully|live)\\s+)?to\\s+${DEPLOY_TARGET}\\b`,
+    `\\bdeployed\\s+(?:the\\s+|a\\s+new\\s+|updated\\s+)?${DEPLOY_SUBJECT}\\b`,
+    `\\b${DEPLOY_SUBJECT}\\s+(?:(?:has|have)\\s+been|was|is|are|were)\\s+deployed\\b`,
+    `\\bnpm\\s+run\\s+deploy\\s+(?:succeeded|passed|completed?|finished)\\b`,
+  ].join("|"),
+  "i",
+);
 const BUILD_CLAIM_RE =
   /\bbuild\s+(?:succeeded|passed|passing|green|ok|finished|completed?|clean(?:ly)?|verified|with\s+no\s+errors|without\s+errors)\b|\bbuild\s+(?:is|was)\s+(?:green|passing|clean|successful|completed?)\b|\bbuilt\s+(?:the\s+(?:project|app|application|package|service|container|image|binary|bundle|client|server|frontend|backend|crate|workspace|site|docs|documentation|dist|release|exe|executable|artifacts?)|cleanly|successfully)\b|\bcompiled\s+(?:the\s+(?:project|app|application|package|service|code|codebase|binary|bundle|crate|module|workspace|sources?|files?)|cleanly|successfully|without\s+errors?)\b|\b(?:project|package|code|app|service|binary|crate|bundle|typescript|rust)\s+compiled\b|\bcompilation\s+(?:succeeded|passed|completed?|clean)\b/i;
 const GENERAL_DONE_RE = /\b(?:completed|done|finished|all tasks pass|shipped)\b/i;
