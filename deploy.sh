@@ -90,6 +90,9 @@ EXTRA_SSH_SYNC() {
   # MCP OAuth tokens are encrypted with this key, so it must survive the .env
   # rewrite above: it lives in its own NAS file, created once, never printed.
   ssh "$DEPLOY_SSH_HOST" "k='${DEPLOY_COMPOSE_DIR}/mcp-oauth.key'; umask 077; [ -s \"\$k\" ] || openssl rand -base64 32 > \"\$k\"; echo \"MCP_OAUTH_ENCRYPTION_KEY=\$(cat \"\$k\")\" >> '${DEPLOY_COMPOSE_DIR}/.env'"
+  # Shared scraper-service API key (created on NAS under scraper-service/, never printed).
+  local SCRAPER_KEY_FILE="${DEPLOY_COMPOSE_ROOT:-/volume1/docker}/scraper-service/scraper-api.key"
+  ssh "$DEPLOY_SSH_HOST" "set -e; k='${SCRAPER_KEY_FILE}'; f='${DEPLOY_COMPOSE_DIR}/.env'; if [ -s \"\$k\" ]; then umask 077; val=\$(tr -d '\r\n' < \"\$k\"); touch \"\$f\"; grep -v '^SCRAPER_API_KEY=' \"\$f\" > \"\${f}.tmp\" || true; printf 'SCRAPER_API_KEY=%s\n' \"\$val\" >> \"\${f}.tmp\"; mv \"\${f}.tmp\" \"\$f\"; chmod 600 \"\$f\"; fi"
   ok "remote NAS .env updated"
 }
 
