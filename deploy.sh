@@ -92,7 +92,7 @@ EXTRA_SSH_SYNC() {
   ssh "$DEPLOY_SSH_HOST" "k='${DEPLOY_COMPOSE_DIR}/mcp-oauth.key'; umask 077; [ -s \"\$k\" ] || openssl rand -base64 32 > \"\$k\"; echo \"MCP_OAUTH_ENCRYPTION_KEY=\$(cat \"\$k\")\" >> '${DEPLOY_COMPOSE_DIR}/.env'"
   # Shared scraper-service API key, provisioned by scraper-service on the NAS; read here, never printed.
   local SCRAPER_KEY_FILE="${DEPLOY_COMPOSE_ROOT:-/volume1/docker}/scraper-service/scraper-api.key"
-  ssh "$DEPLOY_SSH_HOST" "set -e; k='${SCRAPER_KEY_FILE}'; f='${DEPLOY_COMPOSE_DIR}/.env'; if [ ! -s \"\$k\" ]; then echo 'WARN: scraper-api.key missing or empty; SCRAPER_API_KEY not injected' >&2; exit 0; fi; umask 077; val=\$(tr -d '\r\n' < \"\$k\"); [ -n \"\$val\" ] || { echo 'WARN: scraper-api.key whitespace-only; SCRAPER_API_KEY not injected' >&2; exit 0; }; touch \"\$f\"; rc=0; grep -v '^SCRAPER_API_KEY=' \"\$f\" > \"\${f}.tmp\" || rc=\$?; if [ \"\$rc\" -gt 1 ]; then rm -f \"\${f}.tmp\"; exit \"\$rc\"; fi; printf 'SCRAPER_API_KEY=%s\n' \"\$val\" >> \"\${f}.tmp\"; mv \"\${f}.tmp\" \"\$f\"; chmod 600 \"\$f\"" \
+  ssh "$DEPLOY_SSH_HOST" "set -e; k='${SCRAPER_KEY_FILE}'; f='${DEPLOY_COMPOSE_DIR}/.env'; umask 077; touch \"\$f\"; rc=0; grep -v '^SCRAPER_API_KEY=' \"\$f\" > \"\${f}.tmp\" || rc=\$?; if [ \"\$rc\" -gt 1 ]; then rm -f \"\${f}.tmp\"; exit \"\$rc\"; fi; val=''; [ -s \"\$k\" ] && val=\$(tr -d '\r\n' < \"\$k\" | tr -d '[:space:]'); if [ -n \"\$val\" ]; then printf 'SCRAPER_API_KEY=%s\n' \"\$val\" >> \"\${f}.tmp\"; else echo 'WARN: scraper-api.key missing or empty; cleared any stale SCRAPER_API_KEY' >&2; fi; mv \"\${f}.tmp\" \"\$f\"; chmod 600 \"\$f\"" \
     || { echo "SCRAPER_API_KEY injection failed" >&2; exit 1; }
   ok "remote NAS .env updated"
 }
