@@ -175,6 +175,19 @@ describe("one run at a time per domain [C4], and cancel", () => {
     await poll((await after.json()).runId);
   });
 
+  it("a runner that throws synchronously still releases its run slot [H3]", async () => {
+    setRunnerForTests((() => {
+      throw new Error("sync boom");
+    }) as never);
+    const res = await post("/run", body({ domain: "sync-throw" }));
+    expect(res.status).toBe(202);
+    expect(await poll((await res.json()).runId)).toMatchObject({ status: "error", error: "sync boom" });
+    setRunnerForTests(async () => fakeResult("ok"));
+    const next = await post("/run", body({ domain: "sync-throw-2" }));
+    expect(next.status).toBe(202);
+    await poll((await next.json()).runId);
+  });
+
   it("a run past HARNESS2_RUN_TIMEOUT_MS is aborted and recorded timed-out [H3]", async () => {
     process.env.HARNESS2_RUN_TIMEOUT_MS = "30";
     try {

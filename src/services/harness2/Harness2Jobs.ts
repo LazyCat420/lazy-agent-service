@@ -106,7 +106,9 @@ export function startRun(
     controller.abort(new Error("harness2 run deadline exceeded"));
   }, envInt("HARNESS2_RUN_TIMEOUT_MS", DEFAULT_RUN_TIMEOUT_MS));
   timer.unref?.();
-  const done = runner(req, { signal: controller.signal })
+  // The domain slot above is taken synchronously, before the runner can yield; a runner that throws
+  // synchronously still reaches the cleanup below and releases it.
+  const done = new Promise<Harness2Result>((resolve) => resolve(runner(req, { signal: controller.signal })))
     .then((result) => {
       record.result = result;
       if (result.status === "ok") record.status = "done";
