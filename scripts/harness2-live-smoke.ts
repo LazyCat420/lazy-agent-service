@@ -87,9 +87,15 @@ if (process.argv.includes("--status") || process.argv.includes("--remote")) {
   console.log(`POST /run: HTTP ${start.status} ${JSON.stringify(started)}`);
   if (start.status !== 202) process.exit(1);
   let rec: any;
+  // The service aborts a run at HARNESS2_RUN_TIMEOUT_MS (default 90 min); give up 10 min after that.
+  const giveUpAt = t0 + Number(process.env.HARNESS2_RUN_TIMEOUT_MS || 90 * 60_000) + 10 * 60_000;
   for (;;) {
-    rec = (await get(`/runs/${started.runId}`)).body;
+    rec = (await get(`/runs/${started.runId}`).catch(() => ({ body: null }))).body;
     if (rec?.status && rec.status !== "running") break;
+    if (Date.now() > giveUpAt) {
+      console.log(`run ${started.runId}: still ${rec?.status ?? "unreachable"} after ${Math.round((Date.now() - t0) / 1000)}s; giving up`);
+      process.exit(1);
+    }
     await new Promise((r) => setTimeout(r, 15_000));
   }
   const wallS = Math.round((Date.now() - t0) / 1000);

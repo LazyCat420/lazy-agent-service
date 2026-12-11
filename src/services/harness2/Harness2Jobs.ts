@@ -111,8 +111,9 @@ export function startRun(
   const done = new Promise<Harness2Result>((resolve) => resolve(runner(req, { signal: controller.signal })))
     .then((result) => {
       record.result = result;
-      if (result.status === "ok") record.status = "done";
-      else if (result.status === "cancelled") record.status = timedOut ? "timed-out" : "cancelled";
+      if (timedOut) record.status = "timed-out";
+      else if (result.status === "ok") record.status = "done";
+      else if (result.status === "cancelled") record.status = "cancelled";
       else record.status = "failed";
     })
     .catch((error) => {

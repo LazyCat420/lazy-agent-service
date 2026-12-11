@@ -194,6 +194,10 @@ describe("one run at a time per domain [C4], and cancel", () => {
       heldRunner();
       const { runId } = await (await post("/run", body({ domain: "slow" }))).json();
       expect((await poll(runId)).status).toBe("timed-out");
+      // A runner that ignores the abort and still reports ok is timed-out too.
+      setRunnerForTests(async () => (await new Promise((r) => setTimeout(r, 80)), fakeResult("ok")));
+      const late = (await (await post("/run", body({ domain: "slow-ok" }))).json()).runId;
+      expect((await poll(late)).status).toBe("timed-out");
     } finally {
       delete process.env.HARNESS2_RUN_TIMEOUT_MS;
     }
