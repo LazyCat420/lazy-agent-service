@@ -88,7 +88,7 @@ if (process.argv.includes("--status") || process.argv.includes("--remote")) {
   if (start.status !== 202) process.exit(1);
   let rec: any;
   // The service aborts a run at HARNESS2_RUN_TIMEOUT_MS (default 90 min); give up 10 min after that.
-  const giveUpAt = t0 + Number(process.env.HARNESS2_RUN_TIMEOUT_MS || 90 * 60_000) + 10 * 60_000;
+  const giveUpAt = t0 + (Number.isInteger(Number(process.env.HARNESS2_RUN_TIMEOUT_MS)) && Number(process.env.HARNESS2_RUN_TIMEOUT_MS) > 0 ? Number(process.env.HARNESS2_RUN_TIMEOUT_MS) : 90 * 60_000) + 10 * 60_000;
   for (;;) {
     rec = (await get(`/runs/${started.runId}`).catch(() => ({ body: null }))).body;
     if (rec?.status && rec.status !== "running") break;

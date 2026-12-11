@@ -45,9 +45,9 @@ const DEFAULT_RUN_TIMEOUT_MS = 90 * 60_000;
 /** Runs allowed at once across all domains (the model boxes are shared). */
 const DEFAULT_MAX_ACTIVE_RUNS = 1;
 
-function envInt(name: string, fallback: number): number {
+export function envInt(name: string, fallback: number): number {
   const n = Number(process.env[name]);
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
 const jobs = new Map<string, Job>();

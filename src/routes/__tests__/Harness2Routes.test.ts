@@ -10,7 +10,7 @@ import express from "express";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import harness2Router from "../Harness2Routes.ts";
 import { errorHandler } from "../../utils/errors.ts";
-import { setRunnerForTests } from "../../services/harness2/Harness2Jobs.ts";
+import { envInt, setRunnerForTests } from "../../services/harness2/Harness2Jobs.ts";
 import type { Harness2Result } from "../../services/harness2/Harness2Service.ts";
 import { Library } from "../../services/harness2/Library.ts";
 import LocalProviderGateway from "../../services/local-provider/index.ts";
@@ -173,6 +173,15 @@ describe("one run at a time per domain [C4], and cancel", () => {
     const after = await post("/run", body({ domain: "cap-b" }));
     expect(after.status).toBe(202);
     await poll((await after.json()).runId);
+  });
+
+  it("cap and deadline env values must be positive integers, else the default [H3]", () => {
+    for (const bad of ["0", "-3", "0.5", "1.5", "90m", " "]) {
+      process.env.HARNESS2_MAX_ACTIVE_RUNS = bad;
+      expect(envInt("HARNESS2_MAX_ACTIVE_RUNS", 7)).toBe(7);
+    }
+    process.env.HARNESS2_MAX_ACTIVE_RUNS = "3";
+    expect(envInt("HARNESS2_MAX_ACTIVE_RUNS", 7)).toBe(3);
   });
 
   it("a runner that throws synchronously still releases its run slot [H3]", async () => {
