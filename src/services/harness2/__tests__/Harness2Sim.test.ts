@@ -249,6 +249,9 @@ describe("Harness2 + SIM integration (WI-2, arXiv:2611.18856 Eq. 3)", () => {
     // Without evaluateSimOutcome, fixed & missed stay empty rather than falsely claiming fixed!
     expect(acceptedUnverified.simEntry?.attempts[0].fixed).toEqual([]);
     expect(acceptedUnverified.simEntry?.attempts[0].missed).toEqual([]);
+    // [H6] No evaluator: the attempt is stored unverified, never as passed 1/1.
+    expect(acceptedUnverified.simEntry?.attempts[0]).toMatchObject({ accepted: true, verified: false, passed: null });
+    expect(freshStore.renderPrompt("full").split("Unverified edit diagnosis")[1]).not.toMatch(/passed=1\/1/);
     expect(freshStore.snapshot().problems).toHaveLength(2);
 
     // Rejected proposal (base rollout beats proposed edit in mixed pool) is recorded with accepted=false!

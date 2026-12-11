@@ -614,10 +614,12 @@ async function resolveSimRuntime(
   return { simCondition, simStore, simText: simStore.renderPrompt(simCondition) };
 }
 
-function unverifiedSimOutcome(delivered: boolean) {
+/** No evaluator: the outcome is unknown, so it is stored unverified rather than as a pass. */
+function unverifiedSimOutcome() {
   return {
-    passed: delivered ? 1 : 0,
+    passed: null,
     total: 1,
+    verified: false as const,
     fixed: [] as string[],
     missed: [] as string[],
   };
@@ -683,7 +685,7 @@ async function recordSelectedSimAttempt(args: {
           baseRollouts: args.base,
           predicted: fields.predicted,
         })
-      : unverifiedSimOutcome(args.chosen.delivered);
+      : unverifiedSimOutcome();
   const rationale = !accepted
     ? `${fields.rationale} (rejected: base rollout outperformed proposal)`
     : args.evaluateOutcome
@@ -700,6 +702,7 @@ async function recordSelectedSimAttempt(args: {
       missed: evalOut.missed,
       passed: evalOut.passed,
       total: evalOut.total,
+      ...("verified" in evalOut ? { verified: evalOut.verified } : {}),
       domain: args.req.domain,
       upstream: args.req.solver.provider,
       modelId: args.req.solver.model,

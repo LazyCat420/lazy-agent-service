@@ -7,7 +7,7 @@ import { activeRun, cancelRun, getRun, startRun, waitRun } from "../services/har
 import { Library } from "../services/harness2/Library.ts";
 import { SimStore, type SimMemoryCondition } from "../services/harness2/SimStore.ts";
 import { validateTree } from "../services/harness2/HarnessTree.ts";
-import { runtimeAuth } from "../middleware/RuntimeAuth.ts";
+import { runtimeAuth, runtimeAuthOrTrustedPeer } from "../middleware/RuntimeAuth.ts";
 
 const router = Router();
 
@@ -264,6 +264,10 @@ router.post(
     if ("conflict" in started) {
       return res.status(409).json({ error: `a harness2 run is already active in domain ${run.domain}`, runId: started.conflict });
     }
+    if ("capacity" in started) {
+      const { active, max } = started.capacity;
+      return res.status(429).json({ error: `harness2 is at its active-run cap (${max}); retry later`, active });
+    }
     const { runId } = started.record;
     if (body.wait !== true) {
       return res.status(202).json({ runId, status: "running", poll: `/harness2/runs/${runId}`, cancel: `/harness2/runs/${runId}/cancel` });
@@ -275,9 +279,10 @@ router.post(
   }),
 );
 
-/** GET /harness2/runs/:runId — the run record (status running, done, cancelled, error or interrupted). */
+/** GET /harness2/runs/:runId — the run record (status running, done, failed, cancelled, timed-out, error or interrupted). */
 router.get(
   "/runs/:runId",
+  runtimeAuthOrTrustedPeer,
   asyncHandler(async (req, res) => {
     const record = getRun(String(req.params.runId));
     if (!record) return res.status(404).json({ error: "no such run" });
@@ -301,6 +306,7 @@ router.post(
 /** GET /harness2/library/:domain — the domain's INDEX and entry ids. */
 router.get(
   "/library/:domain",
+  runtimeAuthOrTrustedPeer,
   asyncHandler(async (req, res) => {
     const domain = String(req.params.domain);
     if (!ID_RE.test(domain)) return res.status(400).json({ error: "invalid domain" });
@@ -328,6 +334,7 @@ router.delete(
 /** GET /harness2/sim/:domain — inspect Self-Improvement Memory (SIM) problems, attempts, and prompt rendering. */
 router.get(
   "/sim/:domain",
+  runtimeAuthOrTrustedPeer,
   asyncHandler(async (req, res) => {
     const domain = String(req.params.domain);
     if (!ID_RE.test(domain)) return res.status(400).json({ error: "invalid domain" });

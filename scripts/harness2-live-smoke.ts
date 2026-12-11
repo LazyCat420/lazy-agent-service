@@ -1,12 +1,21 @@
 /**
- * Live check of the Harness² loop against the LAN models (documentation chapter 13 §9).
+ * Live SMOKE test of the Harness² loop against the LAN models (documentation chapter 13 §9).
+ * It MUTATES: it starts runs (POST /run) and deletes library entries. For a read-only look at a
+ * deployed service use `--status` (GETs only).
+ *
+ *   npx tsx scripts/harness2-live-smoke.ts --status --base=http://10.0.0.16:5591 [--domain=D] [--run=ID]
+ *   npx tsx scripts/harness2-live-smoke.ts --remote --base=http://10.0.0.16:5591 --solver=vllm/<model> [--improver=vllm-2/<model>] [--domain=harness2-live-smoke]
+ *
+ * `--remote` runs ONE k=1/width=1 task on the deployed service (local providers only, token from
+ * RUNTIME_API_TOKEN), polls the run to its end, reports the run id, status, wall time, and whether
+ * a run record and library entry exist, then deletes the library entries it created.
  *
  * Spends real model calls: about 9 minutes of the Jetson (solver, instance "vllm") and the DGX
  * Spark (improver, "vllm-2"). Not part of the test suite; `scripts/audit-harness2-loop.ts` is the
  * offline counterpart. Check the trading cycle is idle first, since both boxes serve it.
  *
  *   cd agents/lazy-agent-service      # the primary checkout, never a .worktrees/ copy
- *   testrun --mem 3G --max-time 75m -- npx tsx scripts/harness2-live-check.ts [--part=loop|select|all]
+ *   testrun --mem 3G --max-time 75m -- npx tsx scripts/harness2-live-smoke.ts [--part=loop|select|all]
  *
  * Isolation: the library, run store and proxy sessions live in an OS temp directory that is
  * removed on every exit path; VAULT_SERVICE_URL and MONGO_URI are unset so nothing hydrates
@@ -26,6 +35,74 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+
+const flag = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+if (process.argv.includes("--status") || process.argv.includes("--remote")) {
+  const baseUrl = `${(flag("base") || "http://10.0.0.16:5591").replace(/\/+$/, "")}/harness2`;
+  const token = process.env.RUNTIME_API_TOKEN || process.env.RUNTIME_AUTH_SECRET || process.env.INTERNAL_EXECUTE_TOKEN || "";
+  const headers: Record<string, string> = { "content-type": "application/json", ...(token ? { "x-runtime-token": token } : {}) };
+  const get = async (rel: string) => {
+    const res = await fetch(`${baseUrl}${rel}`, { headers });
+    return { status: res.status, body: (await res.json().catch(() => null)) as any };
+  };
+  const domain = flag("domain") || (process.argv.includes("--remote") ? "harness2-live-smoke" : "trading");
+  if (process.argv.includes("--status")) {
+    // Read-only: GETs only, never POST or DELETE.
+    const lib = await get(`/library/${domain}`);
+    const sim = await get(`/sim/${domain}?condition=none`);
+    console.log(`library/${domain}: HTTP ${lib.status} entries=${lib.body?.entries?.length ?? "?"}`);
+    console.log(`sim/${domain}: HTTP ${sim.status} problems=${sim.body?.sim?.problems?.length ?? "?"}`);
+    const runId = flag("run");
+    if (runId) {
+      const run = await get(`/runs/${runId}`);
+      console.log(`runs/${runId}: HTTP ${run.status} status=${run.body?.status ?? "?"} result=${run.body?.result?.status ?? "-"}`);
+    }
+    process.exit(0);
+  }
+  if (!token) throw new Error("--remote needs RUNTIME_API_TOKEN (or RUNTIME_AUTH_SECRET / INTERNAL_EXECUTE_TOKEN)");
+  const ref = (v: string | undefined) => {
+    const [provider, ...model] = (v || "").split("/");
+    return provider ? { provider, model: model.join("/") || undefined } : undefined;
+  };
+  const solver = ref(flag("solver"));
+  if (!solver?.model) throw new Error("--remote needs --solver=<local provider>/<model>");
+  const taskId = `smoke-${Date.now()}`;
+  const before = new Set<string>(((await get(`/library/${domain}`)).body?.entries ?? []).map((e: any) => e.taskId ?? e.id ?? e));
+  const t0 = Date.now();
+  const start = await fetch(`${baseUrl}/run`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      taskId,
+      domain,
+      k: 1,
+      width: 1,
+      task: "Reconcile: lines INV-1 10.00, INV-2 5.50, INV-1 10.00. Report the de-duplicated total and every duplicated invoice id.",
+      baseTree: { "systemprompt.md": "You are an accounts-payable assistant. Be brief.\n" },
+      solver,
+      ...(flag("improver") ? { improver: ref(flag("improver")) } : {}),
+    }),
+  });
+  const started = (await start.json().catch(() => null)) as any;
+  console.log(`POST /run: HTTP ${start.status} ${JSON.stringify(started)}`);
+  if (start.status !== 202) process.exit(1);
+  let rec: any;
+  for (;;) {
+    rec = (await get(`/runs/${started.runId}`)).body;
+    if (rec?.status && rec.status !== "running") break;
+    await new Promise((r) => setTimeout(r, 15_000));
+  }
+  const wallS = Math.round((Date.now() - t0) / 1000);
+  const after = ((await get(`/library/${domain}`)).body?.entries ?? []).map((e: any) => e.taskId ?? e.id ?? e);
+  const created = after.filter((id: string) => !before.has(id));
+  console.log(`run ${started.runId}: status=${rec.status} result=${rec.result?.status ?? "-"} wall=${wallS}s error=${rec.error ?? "-"}`);
+  console.log(`run record readable: ${Boolean(rec.runId)}; library entries created: ${created.length ? created.join(", ") : "none"}`);
+  for (const id of created) {
+    const res = await fetch(`${baseUrl}/library/${domain}/${encodeURIComponent(id)}`, { method: "DELETE", headers });
+    console.log(`DELETE library/${domain}/${id}: HTTP ${res.status}`);
+  }
+  process.exit(rec.status === "done" ? 0 : 1);
+}
 
 const REPO = process.env.HARNESS2_LIVE_REPO || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const part = (process.argv.find((a) => a.startsWith("--part=")) ?? "--part=all").slice("--part=".length);
@@ -57,7 +134,7 @@ globalThis.fetch = (async (input: any, init?: any) => {
   const u = new URL(href);
   if (allowed.has(u.host) || ["127.0.0.1", "localhost"].includes(u.hostname)) return realFetch(input, init);
   blocked.add(u.host);
-  throw new Error(`harness2 live check: external fetch blocked: ${u.host}`);
+  throw new Error(`harness2 live smoke: external fetch blocked: ${u.host}`);
 }) as typeof fetch;
 const mod = (rel: string) => import(path.join(REPO, rel));
 
@@ -127,7 +204,7 @@ try {
     // POST /harness2/run is behind runtimeAuth; the secret is the same one the
     // service reads, so the in-process check presents it like a trusted backend.
     const runtimeToken = process.env.RUNTIME_API_TOKEN || process.env.RUNTIME_AUTH_SECRET || process.env.INTERNAL_EXECUTE_TOKEN;
-    if (!runtimeToken) throw new Error("harness2 live check: set RUNTIME_API_TOKEN (or RUNTIME_AUTH_SECRET / INTERNAL_EXECUTE_TOKEN) — POST /harness2/run requires the runtime token");
+    if (!runtimeToken) throw new Error("harness2 live smoke: set RUNTIME_API_TOKEN (or RUNTIME_AUTH_SECRET / INTERNAL_EXECUTE_TOKEN) — POST /harness2/run requires the runtime token");
     const post = async (url: string, payload: unknown) => {
       const res = await fetch(`${base}${url}`, {
         method: "POST",
@@ -250,7 +327,7 @@ try {
     if (r.experience?.entry) log(`k=2 lesson (${r.experience.entry.confidence.split(/\s/)[0]}): ${JSON.stringify(r.experience.entry.lesson)}`);
   }
 } catch (error) {
-  verdict("live check crashed", false, error instanceof Error ? error.stack || error.message : String(error));
+  verdict("live smoke crashed", false, error instanceof Error ? error.stack || error.message : String(error));
 } finally {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   log(`blocked hosts: ${JSON.stringify([...blocked])}`);

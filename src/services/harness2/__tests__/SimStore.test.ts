@@ -25,6 +25,29 @@ function makeTempFile(name = "SIM.json"): string {
 }
 
 describe("SimStore (arXiv:2611.18856 Self-Improvement Memory)", () => {
+  it("stores an unverified attempt with passed null and never renders it as a pass [H6]", async () => {
+    const store = new SimStore("unverified", { filePath: makeTempFile(), useMongo: false });
+    const entry = await store.recordAttempt({
+      rootCause: "Missing totals check",
+      round: 1,
+      sample: "agg1",
+      accepted: true,
+      what: "added totals skill",
+      files: ["skills/totals/SKILL.md"],
+      rationale: "no evaluator",
+      predicted: ["t1"],
+      fixed: [],
+      missed: [],
+      passed: 1,
+      total: 1,
+      verified: false,
+      modelId: "Qwen3.8-Flash-Next",
+    });
+    expect(entry.attempts[0]).toMatchObject({ verified: false, passed: null });
+    for (const cap of [undefined, 300]) expect(renderSimPromptBlock(store.snapshot(), "full", cap)).not.toMatch(/passed=1\/1/);
+    expect(store.renderPrompt("full")).toMatch(/UNVERIFIED/);
+  });
+
   it("groups attempts under a problem, derives modelFamily dynamically, and retains missed/regressed attempts", async () => {
     const filePath = makeTempFile();
     const store = new SimStore("v3-quant-crsi", { filePath, useMongo: false });

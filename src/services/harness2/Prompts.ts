@@ -81,7 +81,8 @@ export const SIM_GUIDANCE = `# HOW TO USE SELF-IMPROVEMENT MEMORY (SIM)
 5. Revise, replace, or override an inherited harness modification when new evidence warrants it.
 6. Revisit a previously tested direction ONLY when new evidence justifies it; do not blindly repeat a missed edit.
 7. Create a new problem entry (\`NEW\`) when existing diagnoses do not explain the failure.
-8. Give task-specific evidence more weight in similar settings and less when both benchmark and model change.`;
+8. Give task-specific evidence more weight in similar settings and less when both benchmark and model change.
+9. An attempt marked UNVERIFIED was adopted but never evaluated: it is an untested idea, not a fix.`;
 
 export const SIM_MANIFEST_FORMAT = `# SIM CHANGE MANIFEST (FROZEN BEFORE EVALUATION)
 

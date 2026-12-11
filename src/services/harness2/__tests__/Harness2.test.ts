@@ -86,6 +86,29 @@ describe("task-level recursion", () => {
     expect(r.stages.every((s) => s.keptBase && !s.fellBack)).toBe(true);
   });
 
+  it.each(["parallel", "sequential"] as const)("%s: KEEP_BASE stages reuse a base rollout instead of a new one [H4]", async (mode) => {
+    const labels: string[] = [];
+    const d: RecursionDeps = {
+      ...deps(async () => "<notes>KEEP_BASE</notes>"),
+      execute: async (tree, label) => (labels.push(label), executor(tree, label)),
+    };
+    const base = await rollBase(d, 1);
+    const r = mode === "parallel" ? await runParallel(1, base, d) : await runSequential(1, base, d);
+    expect(labels).toEqual(["base1"]);
+    for (const l of r.finals) expect(r.rollouts[l]).toMatchObject({ label: l, output: base[0].output, reusedFrom: "base1" });
+    expect(r.ledger).toHaveLength(4);
+  });
+
+  it("an edited stage still pays its own rollout [H4]", async () => {
+    const labels: string[] = [];
+    const d: RecursionDeps = {
+      ...deps(async (_p, label) => (label.startsWith("dom") ? editReply : "<notes>KEEP_BASE</notes>")),
+      execute: async (tree, label) => (labels.push(label), executor(tree, label)),
+    };
+    await runParallel(1, await rollBase(d, 1), d);
+    expect(labels.sort()).toEqual(["base1", "dom1"]);
+  });
+
   it("composer sees every candidate's tree and rollout", async () => {
     let aggPrompt = "";
     const d = deps(async (prompt, label) => {

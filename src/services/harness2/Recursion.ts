@@ -30,6 +30,8 @@ export interface RunView {
   /** Readable trajectory: tool calls, results, thinking excerpt, final text. */
   trajectory: string;
   error: string;
+  /** Set when no rollout ran: the stage kept its fallback harness, so this is that harness's rollout. */
+  reusedFrom?: string;
 }
 
 export type Executor = (tree: Tree, label: string) => Promise<Omit<RunView, "label">>;
@@ -367,6 +369,15 @@ async function roll(deps: RecursionDeps, label: string, tree: Tree): Promise<Run
   }
 }
 
+/**
+ * A stage that kept its fallback harness unchanged (`keptBase`) measures only sampling noise, so it
+ * reuses `ref` (a rollout of that same harness) instead of paying for another solver rollout.
+ */
+function rollStage(deps: RecursionDeps, stage: Stage, ref: RunView | undefined): Promise<RunView> {
+  if (stage.keptBase && ref) return Promise.resolve({ ...ref, label: stage.label, reusedFrom: ref.reusedFrom ?? ref.label });
+  return roll(deps, stage.label, stage.tree);
+}
+
 /** Roll the k base replicates under the unmodified harness. */
 export async function rollBase(deps: RecursionDeps, k: number): Promise<RunView[]> {
   return mapLimit(Array.from({ length: k }, (_, i) => `base${i + 1}`), deps.width ?? 2, (l) => roll(deps, l, deps.baseTree));
@@ -392,14 +403,14 @@ export async function runParallel(k: number, base: RunView[], deps: RecursionDep
   const stages = await mapLimit(specs, width, (s) =>
     runStage({ label: s.label, dim: s.dim, job: prompts.propose(deps.bp, s.dim, { k, index: s.i }), fallback: deps.baseTree, base, deps }),
   );
-  record(result, stages, await mapLimit(stages, width, (s) => roll(deps, s.label, s.tree)));
+  record(result, stages, await mapLimit(stages, width, (s) => rollStage(deps, s, base[0])));
 
   const pool = stages.map((s) => ({ label: s.label, tree: s.tree, rollout: result.rollouts[s.label] }));
   const decisions = decisionsOf(stages);
   const aggs = await mapLimit(Array.from({ length: k }, (_, i) => i + 1), width, (i) =>
     runStage({ label: `agg${i}`, dim: "AGG", job: prompts.aggregate(deps.bp, { k, index: i }), fallback: deps.baseTree, base, deps, pool, decisions }),
   );
-  record(result, aggs, await mapLimit(aggs, width, (s) => roll(deps, s.label, s.tree)));
+  record(result, aggs, await mapLimit(aggs, width, (s) => rollStage(deps, s, base[0])));
   result.finals = aggs.map((s) => s.label);
   result.similarity = diversity(Object.fromEntries(aggs.map((s) => [s.label, s.tree])));
   return result;
@@ -411,6 +422,8 @@ export async function runSequential(k: number, base: RunView[], deps: RecursionD
   const result: ModeResult = { mode: "seq", k, stages: [], trees: {}, rollouts: {}, finals: [], ledger: [], similarity: null };
   record(result, [], base);
   let current: Tree = { ...deps.baseTree };
+  // A rollout of `current`: base1 first, then each round's composition.
+  let currentRollout: RunView | undefined = base[0];
   let history: Array<{ label: string; tree: Tree; rollout?: RunView }> = [];
   for (let t = 1; t <= k; t++) {
     const fallback = current;
@@ -427,7 +440,7 @@ export async function runSequential(k: number, base: RunView[], deps: RecursionD
         decisions: decisionsOf(result.stages),
       });
     });
-    record(result, stages, await mapLimit(stages, width, (s) => roll(deps, s.label, s.tree)));
+    record(result, stages, await mapLimit(stages, width, (s) => rollStage(deps, s, currentRollout)));
     const roundPool = [...history, ...stages.map((s) => ({ label: s.label, tree: s.tree, rollout: result.rollouts[s.label] }))];
     const ck = `c${t}`;
     const comp = await runStage({
@@ -440,9 +453,10 @@ export async function runSequential(k: number, base: RunView[], deps: RecursionD
       pool: roundPool,
       decisions: decisionsOf(result.stages),
     });
-    record(result, [comp], [await roll(deps, ck, comp.tree)]);
+    record(result, [comp], [await rollStage(deps, comp, currentRollout)]);
     history = [...roundPool, { label: ck, tree: comp.tree, rollout: result.rollouts[ck] }];
     current = comp.tree;
+    currentRollout = result.rollouts[ck];
   }
   result.finals = Array.from({ length: k }, (_, i) => `c${i + 1}`);
   return result;

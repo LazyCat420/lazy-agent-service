@@ -14,7 +14,7 @@ import logger from "../../utils/logger.ts";
 import { runHarness2, type Harness2Request, type Harness2Result } from "./Harness2Service.ts";
 import { libraryRootOf, slug } from "./Library.ts";
 
-export type RunStatus = "running" | "done" | "cancelled" | "error" | "interrupted";
+export type RunStatus = "running" | "done" | "failed" | "cancelled" | "timed-out" | "error" | "interrupted";
 
 export interface RunRecord {
   runId: string;
@@ -39,6 +39,16 @@ interface Job {
 /** Finished jobs kept in memory for polling; older ones are read back from disk. */
 const KEEP_FINISHED = 50;
 const RUN_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,200}$/;
+
+/** Whole-run wall-clock deadline; per-call deadlines alone let a k=4 run take hours. */
+const DEFAULT_RUN_TIMEOUT_MS = 90 * 60_000;
+/** Runs allowed at once across all domains (the model boxes are shared). */
+const DEFAULT_MAX_ACTIVE_RUNS = 1;
+
+function envInt(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
 
 const jobs = new Map<string, Job>();
 const activeByDomain = new Map<string, string>();
@@ -74,10 +84,14 @@ export function activeRun(domain: string): string | undefined {
 }
 
 /** Start a run in the background, or report the run that already holds the domain. */
-export function startRun(req: Harness2Request): { record: RunRecord } | { conflict: string } {
+export function startRun(
+  req: Harness2Request,
+): { record: RunRecord } | { conflict: string } | { capacity: { active: string[]; max: number } } {
   const key = slug(req.domain);
   const busy = activeByDomain.get(key);
   if (busy) return { conflict: busy };
+  const max = envInt("HARNESS2_MAX_ACTIVE_RUNS", DEFAULT_MAX_ACTIVE_RUNS);
+  if (activeByDomain.size >= max) return { capacity: { active: [...activeByDomain.values()], max } };
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "");
   const runId = `${slug(req.taskId).replace(/\./g, "_")}-${stamp}-${randomBytes(3).toString("hex")}`;
   const root = libraryRootOf(req.libraryRoot);
@@ -86,17 +100,26 @@ export function startRun(req: Harness2Request): { record: RunRecord } | { confli
   const controller = new AbortController();
   activeByDomain.set(key, runId);
   persist(root, record);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("harness2 run deadline exceeded"));
+  }, envInt("HARNESS2_RUN_TIMEOUT_MS", DEFAULT_RUN_TIMEOUT_MS));
+  timer.unref?.();
   const done = runner(req, { signal: controller.signal })
     .then((result) => {
       record.result = result;
-      record.status = result.status === "cancelled" ? "cancelled" : "done";
+      if (result.status === "ok") record.status = "done";
+      else if (result.status === "cancelled") record.status = timedOut ? "timed-out" : "cancelled";
+      else record.status = "failed";
     })
     .catch((error) => {
-      record.status = controller.signal.aborted ? "cancelled" : "error";
+      record.status = timedOut ? "timed-out" : controller.signal.aborted ? "cancelled" : "error";
       record.error = errText(error);
       logger.warn(`[harness2] run ${runId} failed: ${record.error}`);
     })
     .then(() => {
+      clearTimeout(timer);
       record.finishedAt = new Date().toISOString();
       persist(root, record);
       activeByDomain.delete(key);

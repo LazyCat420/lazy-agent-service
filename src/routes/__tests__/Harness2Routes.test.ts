@@ -38,8 +38,10 @@ const RUNTIME_TOKEN = "harness2-test-runtime-token";
 beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "harness2-routes-"));
   process.env.HARNESS2_LIBRARY_PATH = root;
+  process.env.HARNESS2_SIM_PATH = root;
   process.env.RUNTIME_API_TOKEN = RUNTIME_TOKEN;
   const app = express();
+  app.set("trust proxy", true);
   app.use(express.json());
   app.use("/harness2", harness2Router);
   app.use(errorHandler);
@@ -48,13 +50,17 @@ beforeAll(async () => {
   });
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}/harness2`;
 });
-afterEach(() => setRunnerForTests());
+afterEach(() => {
+  setRunnerForTests();
+  delete process.env.HARNESS2_MAX_ACTIVE_RUNS;
+});
 afterAll(async () => {
   if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   if (savedRoot === undefined) delete process.env.HARNESS2_LIBRARY_PATH;
   else process.env.HARNESS2_LIBRARY_PATH = savedRoot;
   if (savedRuntimeToken === undefined) delete process.env.RUNTIME_API_TOKEN;
   else process.env.RUNTIME_API_TOKEN = savedRuntimeToken;
+  delete process.env.HARNESS2_SIM_PATH;
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -141,6 +147,7 @@ describe("one run at a time per domain [C4], and cancel", () => {
   });
 
   it("a second run in a busy domain gets 409; another domain still starts", async () => {
+    process.env.HARNESS2_MAX_ACTIVE_RUNS = "2";
     const release = heldRunner();
     const first = await (await post("/run", body({ domain: "busy" }))).json();
     const second = await post("/run", body({ domain: "busy", taskId: "t2" }));
@@ -150,8 +157,43 @@ describe("one run at a time per domain [C4], and cancel", () => {
     expect(other.status).toBe(202);
     release();
     expect((await poll(first.runId)).status).toBe("done");
+    await poll((await other.json()).runId);
     expect((await post("/run", body({ domain: "busy", taskId: "t3" }))).status).toBe(202);
   });
+
+  it("the global active-run cap answers 429 across domains [H3]", async () => {
+    delete process.env.HARNESS2_MAX_ACTIVE_RUNS;
+    const release = heldRunner();
+    const first = await (await post("/run", body({ domain: "cap-a" }))).json();
+    const second = await post("/run", body({ domain: "cap-b" }));
+    expect(second.status).toBe(429);
+    expect((await second.json()).active).toEqual([first.runId]);
+    release();
+    await poll(first.runId);
+    const after = await post("/run", body({ domain: "cap-b" }));
+    expect(after.status).toBe(202);
+    await poll((await after.json()).runId);
+  });
+
+  it("a run past HARNESS2_RUN_TIMEOUT_MS is aborted and recorded timed-out [H3]", async () => {
+    process.env.HARNESS2_RUN_TIMEOUT_MS = "30";
+    try {
+      heldRunner();
+      const { runId } = await (await post("/run", body({ domain: "slow" }))).json();
+      expect((await poll(runId)).status).toBe("timed-out");
+    } finally {
+      delete process.env.HARNESS2_RUN_TIMEOUT_MS;
+    }
+  });
+
+  it.each(["base-failed", "improver-failed", "no-output", "selection-fallback"] as const)(
+    "a %s result records status failed, keeping the detail [H2]",
+    async (status) => {
+      setRunnerForTests(async () => fakeResult(status));
+      const { runId } = await (await post("/run", body({ domain: `fail-${status}` }))).json();
+      expect(await poll(runId)).toMatchObject({ status: "failed", result: { status } });
+    },
+  );
 
   it("cancel aborts the run's signal and the record ends cancelled", async () => {
     heldRunner();
@@ -185,6 +227,15 @@ describe("request validation [C1, C3, A12]", () => {
   it("bench.work may restate a task that mentions a score", async () => {
     setRunnerForTests(async () => fakeResult("ok"));
     expect((await post("/run", body({ domain: "scores", bench: { work: "Compute each applicant's credit score." } }))).status).toBe(202);
+  });
+});
+
+describe("read routes need a token or a trusted peer [H5]", () => {
+  it.each(["/runs/t9-20261022T000000-abc123", "/library/finance", "/sim/finance"])("GET %s", async (url) => {
+    const outsider = { "x-forwarded-for": "192.0.2.7" };
+    expect((await fetch(`${base}${url}`, { headers: outsider })).status).toBe(401);
+    expect((await fetch(`${base}${url}`, { headers: { ...outsider, "x-runtime-token": "wrong" } })).status).toBe(401);
+    expect((await fetch(`${base}${url}`, { headers: { ...outsider, "x-runtime-token": RUNTIME_TOKEN } })).status).not.toBe(401);
   });
 });
 

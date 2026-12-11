@@ -60,8 +60,11 @@ export interface SimAttempt {
   predicted: string[];
   fixed: string[];
   missed: string[];
-  passed: number;
+  /** null when no evaluator checked the outcome (`verified: false`). */
+  passed: number | null;
   total: number;
+  /** false: no evaluator ran, so the outcome is unknown and must not read as a fix. Absent on legacy rows. */
+  verified?: boolean;
   domain: string;
   perModel?: Record<string, SimPerModelOutcome>;
   provenance: SimProvenance;
@@ -108,8 +111,9 @@ export interface RecordSimAttemptInput {
   predicted: string[];
   fixed: string[];
   missed: string[];
-  passed: number;
+  passed: number | null;
   total: number;
+  verified?: boolean;
   domain?: string;
   benchmark?: string;
   upstream?: string;
@@ -172,8 +176,9 @@ function buildSimAttempt(docDomain: string, input: RecordSimAttemptInput): SimAt
     predicted: uniqueSorted(input.predicted),
     fixed: uniqueSorted(input.fixed),
     missed: uniqueSorted(input.missed),
-    passed: input.passed,
+    passed: input.verified === false ? null : input.passed,
     total: input.total,
+    ...(input.verified === false ? { verified: false } : {}),
     domain,
     ...(input.perModel ? { perModel: input.perModel } : {}),
     provenance: {
@@ -273,10 +278,14 @@ function truncateField(value: string, maxLen: number, tag: string): string {
   return value.length > maxLen ? `${value.slice(0, maxLen)}…[${tag}]` : value;
 }
 
+function outcomeText(a: SimAttempt): string {
+  return a.verified === false || a.passed === null ? "UNVERIFIED (no evaluator ran; not a confirmed fix)" : `passed=${a.passed}/${a.total}`;
+}
+
 function renderAttemptLine(a: SimAttempt, level: 0 | 1 | 2): string {
   const sup = a.supersededByRound !== undefined ? ` (later revised in r${a.supersededByRound})` : "";
   if (level >= 2) {
-    return `  - [r${a.round}/${a.sample}] accepted=${a.accepted}${sup} | passed=${a.passed}/${a.total} | fixed=${a.fixed.length} missed=${a.missed.length}`;
+    return `  - [r${a.round}/${a.sample}] accepted=${a.accepted}${sup} | ${outcomeText(a)} | fixed=${a.fixed.length} missed=${a.missed.length}`;
   }
   const what = level >= 1 ? truncateField(a.what, 140, "compacted") : a.what;
   const rationale = level >= 1 ? truncateField(a.rationale, 140, "compacted") : a.rationale;
@@ -286,7 +295,7 @@ function renderAttemptLine(a: SimAttempt, level: 0 | 1 | 2): string {
     `    files: ${files}`,
     `    what: ${what}`,
     `    rationale: ${rationale}`,
-    `    outcomes: passed=${a.passed}/${a.total} | predicted=[${a.predicted.join(", ")}] | fixed=[${a.fixed.join(", ")}] | missed=[${a.missed.join(", ")}]${formatPerModel(a.perModel)}`,
+    `    outcomes: ${outcomeText(a)} | predicted=[${a.predicted.join(", ")}] | fixed=[${a.fixed.join(", ")}] | missed=[${a.missed.join(", ")}]${formatPerModel(a.perModel)}`,
   ].join("\n");
 }
 
