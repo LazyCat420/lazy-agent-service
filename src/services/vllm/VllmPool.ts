@@ -558,7 +558,7 @@ type MemberHealth = Awaited<ReturnType<typeof probeHealth>>;
 function buildFallbackPoolSelection(params: {
   loads: Record<string, number>;
   sessionKey: string | null;
-  preferred: string | undefined;
+  preferred: string | null;
   modelsByMember: Record<string, string>;
 }): PoolSelection {
   const fallback = POOL_MEMBERS.reduce((a, b) =>
@@ -609,7 +609,7 @@ function resolveTargetPoolModel(params: {
   loads: Record<string, number>;
   req: PoolRequestShape;
   sessionKey: string | null;
-  preferred: string | undefined;
+  preferred: string | null;
 }): string | null {
   const { live, healthByName, loads, req, sessionKey, preferred } = params;
   const requestedModel = req.body?.model;

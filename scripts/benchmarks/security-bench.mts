@@ -9,7 +9,7 @@
  *      event loop (lag is measured while each payload runs).
  *   2. SSRF corpus — literal encodings, private-resolving names, mixed DNS
  *      answers, redirect hops, credentials-in-URL; public hosts must pass.
- *   3. /execute key — open when unset, enforced (constant-time) when set.
+ *   3. /execute key — closed (503) when unset, enforced (constant-time) when set.
  *   4. Offload store — results written by one instance are found by another.
  *   5. Reasoning round-trip — the tool turn carries reasoning_content.
  * --live adds real-DNS SSRF probes (nip.io / localtest.me) and a public fetch.
@@ -198,23 +198,47 @@ if (live) {
 const callGate = (headers: Record<string, string>, body: Record<string, unknown> = {}) => {
   let passed = false;
   let status = 200;
+  let payload: Record<string, unknown> | undefined;
   requireExecuteKey(
     { headers, body } as never,
-    { status: (code: number) => { status = code; return { json: () => {} }; }, json: () => {} } as never,
+    {
+      status: (code: number) => {
+        status = code;
+        return { json: (data: Record<string, unknown>) => { payload = data; } };
+      },
+      json: (data: Record<string, unknown>) => { payload = data; },
+    } as never,
     () => { passed = true; },
   );
-  return { passed, status };
+  return { passed, status, payload };
 };
-delete process.env.EXECUTE_API_KEY;
-record("execute-key", "open when EXECUTE_API_KEY unset (back-compat)", callGate({}).passed, "LAN-open default");
-const key = `auth_${crypto.randomBytes(16).toString("hex")}`;
-process.env.EXECUTE_API_KEY = key;
-record("execute-key", "no key → 401", callGate({}).status === 401, "");
-record("execute-key", "wrong key → 401", callGate({ "x-api-key": key.slice(0, -1) + "0" }).status === 401, "");
-record("execute-key", "wrong length → 401", callGate({ "x-api-key": "short" }).status === 401, "");
-record("execute-key", "x-api-key accepted", callGate({ "x-api-key": key }).passed, "");
-record("execute-key", "Bearer accepted", callGate({ authorization: `Bearer ${key}` }).passed, "");
-delete process.env.EXECUTE_API_KEY;
+const prevExecuteApiKey = process.env.EXECUTE_API_KEY;
+try {
+  delete process.env.EXECUTE_API_KEY;
+  const unset = callGate({});
+  record(
+    "execute-key",
+    "closed when EXECUTE_API_KEY unset → 503",
+    !unset.passed && unset.status === 503 && unset.payload?.error === "EXECUTE_KEY_UNCONFIGURED",
+    `status=${unset.status} error=${String(unset.payload?.error ?? "none")}`,
+  );
+  const key = `auth_${crypto.randomBytes(16).toString("hex")}`;
+  const wrongKey = key.slice(0, -1) + (key.endsWith("0") ? "1" : "0");
+  process.env.EXECUTE_API_KEY = key;
+  const noKey = callGate({});
+  const wrong = callGate({ "x-api-key": wrongKey });
+  const short = callGate({ "x-api-key": "short" });
+  const headerOk = callGate({ "x-api-key": key });
+  const bearerOk = callGate({ authorization: `Bearer ${key}` });
+  record("execute-key", "no key → 401", !noKey.passed && noKey.status === 401, "");
+  record("execute-key", "wrong key → 401", !wrong.passed && wrong.status === 401, "");
+  record("execute-key", "wrong length → 401", !short.passed && short.status === 401, "");
+  record("execute-key", "x-api-key accepted", headerOk.passed && headerOk.status === 200, "");
+  record("execute-key", "Bearer accepted", bearerOk.passed && bearerOk.status === 200, "");
+} finally {
+  if (prevExecuteApiKey === undefined) delete process.env.EXECUTE_API_KEY;
+  else process.env.EXECUTE_API_KEY = prevExecuteApiKey;
+}
 
 // ── 4. Offload store ────────────────────────────────────────────────
 {
@@ -254,7 +278,7 @@ for (const c of checks) {
 for (const [section, s] of bySection) console.log(`${s.pass === s.total ? "PASS" : "FAIL"}  ${section.padEnd(18)} ${s.pass}/${s.total}`);
 for (const c of failed) console.log(`  ✗ [${c.section}] ${c.name} — ${c.detail}`);
 const interp = checks.filter((c) => c.section === "code_interpreter" && c.ms !== undefined);
-console.log(`code_interpreter: slowest payload ${Math.max(...interp.map((c) => c.ms ?? 0))} ms (deadline 1500 ms)`);
+console.log(`code_interpreter: slowest payload ${Math.max(...interp.map((c) => c.ms ?? 0))} ms (snippet timeout 1500 ms, outer kill 2500 ms, bound 6000 ms)`);
 const report = {
   generated_at: new Date().toISOString(),
   live,

@@ -52,7 +52,7 @@ router.post(
   "/",
   asyncHandler(async (req: Request, res: Response) => {
     const parsed = validateOpenAIEmbeddingsBody(req.body);
-    if ("error" in parsed) {
+    if (parsed.error) {
       return openAIError(res, 400, parsed.error.message, parsed.error.param);
     }
     const { texts, encoding, dimensions, inputType, user } = parsed;

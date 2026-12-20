@@ -854,7 +854,7 @@ function computeRunModelHint(opts: {
   }
   const defaultServed =
     !opts.defaultIsAuto &&
-    Boolean(opts.defaultModel) &&
+    typeof opts.defaultModel === "string" && opts.defaultModel.length > 0 &&
     DynamicModelResolver.isModelAllowedForProfile(
       opts.defaultModel,
       opts.allowedProviders,
