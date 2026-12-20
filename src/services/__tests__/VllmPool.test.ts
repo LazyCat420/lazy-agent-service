@@ -824,11 +824,10 @@ describe("review fixes (QP-1..QP-6)", () => {
 });
 
 describe("buildPoolMembers", () => {
-  it("defaults to the unified local pool: gold-spark (10.0.0.141) and dell2 (10.0.0.37)", () => {
+  it("defaults to the 4x Spark TP=4 head node dell2 (10.0.0.37)", () => {
     const members = buildPoolMembers(undefined, {});
-    expect(members).toHaveLength(2);
-    expect(members[0]).toMatchObject({ name: "gold-spark", ip: "10.0.0.141" });
-    expect(members[1]).toMatchObject({ name: "dell2", ip: "10.0.0.37" });
+    expect(members).toHaveLength(1);
+    expect(members[0]).toMatchObject({ name: "dell2", ip: "10.0.0.37" });
   });
 
   it("loads both members from a two-name spec, dell1 at 10.0.0.131", () => {

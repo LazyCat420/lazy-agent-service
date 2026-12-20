@@ -3,8 +3,8 @@
  *
  * Lives in its own file because `POOL_MEMBERS` is built once at module load:
  * the two-member suite sets the env before importing, so this file clears it
- * (vi.hoisted runs before imports) and observes the unified DeepSeek default —
- * `gold-spark,dell2`.
+ * (vi.hoisted runs before imports) and observes the 4x Spark TP=4 head-node
+ * default (`dell2`) plus the `ENABLE_GOLD_SPARK` standalone gate.
  */
 import { describe, expect, it, vi } from "vitest";
 

@@ -12,9 +12,9 @@
       "auto"
     ],
     "allowed_providers": [
-      "vllm-2",
       "vllm-4",
       "vllm-5",
+      "vllm-2",
       "vllm-shim"
     ],
     "temperature_range": [
