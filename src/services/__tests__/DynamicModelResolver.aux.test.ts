@@ -388,4 +388,16 @@ describe("DynamicModelResolver dynamic swap resilience (W6)", () => {
       model: "DeepSeek-V4.1-Flash-1017",
     });
   });
+
+  it("routes smart roles to the 4x Spark pool (vllm-4) when vllm-2 is offline alongside Jetson", () => {
+    DynamicModelResolver.setMockStatuses([
+      jetson,
+      { ...goldSpark, online: false, models: [] },
+      poolA,
+    ]);
+    expect(DynamicModelResolver.resolveProviderAndModel("trader", ["vllm", "vllm-4", "vllm-2"])).toEqual({
+      provider: "vllm-4",
+      model: "DeepSeek-V4.1-Flash-1017",
+    });
+  });
 });

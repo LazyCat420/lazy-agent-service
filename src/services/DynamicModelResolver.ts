@@ -279,7 +279,7 @@ export class DynamicModelResolver {
 
     // Default fallback
     return {
-      provider: allowedProviders[0] || "vllm-2",
+      provider: allowedProviders[0] || "vllm-4",
       model: normalizedRequestedModel || "default-model",
     };
   }
@@ -351,7 +351,7 @@ export class DynamicModelResolver {
     };
   }
 
-  /** Light/small roles prefer Jetson (vllm); smart/large roles prefer Gold Spark (vllm-2). */
+  /** Light/small roles prefer Jetson (vllm); smart/large roles prefer the 4× Spark TP=4 pool (vllm-4/vllm-5), falling back to standalone Gold Spark (vllm-2). */
   private static resolveRolePreferredHost(
     role: string,
     onlineHosts: HostModelStatus[],
@@ -360,13 +360,15 @@ export class DynamicModelResolver {
     const isLightRole = ["junior", "collector", "scout", "summarizer", "bull", "bear"].some((k) =>
       role.toLowerCase().includes(k),
     );
-    const preferredInstanceId = isLightRole ? "vllm" : "vllm-2";
-    const preferredHost = onlineHosts.find((h) => h.instanceId === preferredInstanceId);
-    if (preferredHost && preferredHost.models.length > 0) {
-      return {
-        provider: preferredInstanceId,
-        model: this.pickServedModel(preferredHost, normalizedRequestedModel),
-      };
+    const preferredIds = isLightRole ? ["vllm"] : ["vllm-4", "vllm-5", "vllm-2"];
+    for (const preferredInstanceId of preferredIds) {
+      const preferredHost = onlineHosts.find((h) => h.instanceId === preferredInstanceId);
+      if (preferredHost && preferredHost.models.length > 0) {
+        return {
+          provider: preferredInstanceId,
+          model: this.pickServedModel(preferredHost, normalizedRequestedModel),
+        };
+      }
     }
     return null;
   }
@@ -402,7 +404,7 @@ export class DynamicModelResolver {
    * Fallback allowed local providers for auxiliary (side-task) resolution when
    * the instance registry has no registered non-embedding vLLM boxes.
    */
-  private static readonly DEFAULT_AUX_ALLOWED_PROVIDERS = ["vllm", "vllm-2"];
+  private static readonly DEFAULT_AUX_ALLOWED_PROVIDERS = ["vllm", "vllm-4", "vllm-5", "vllm-2"];
 
   private static isEmbedderInstance(
     inst: { id: string; baseUrl?: string; nickname?: string },

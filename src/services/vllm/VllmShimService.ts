@@ -107,20 +107,15 @@ const CAPACITY_GROUPS: Record<string, string> = {
 };
 
 /**
- * Upstreams that are registered but NOT in the default active pool.
- *
- * `jetson-2` (10.0.0.30:8001) is the embeddinggemma embedder behind LAS
- * instance vllm-3, not a chat box. TCK-4016 (2026-11-07): its
- * `/vllm-shim/jetson-2/v1/models` answered HTTP 502 while it stayed in
- * rotation, so every discovery probe paid a dead round trip. `dell1`
- * (10.0.0.131:8888, physical dellbox2) is rank 1 of the Dell TP=2 cluster and
- * exposes no API port of its own (`dell2` at 10.0.0.37 serves the cluster).
- * Requests to a disabled upstream get a clean JSON answer instead of a proxied
- * 502; opt in with ENABLE_JETSON_2=1 or ENABLE_DELL1=1.
+ * Upstreams registered but NOT in the default active pool: `jetson-2` (embedder,
+ * TCK-4016), plus `dell1` (.131) and `gold-spark` (.141) — worker ranks in the
+ * 4× DGX Spark TP=4 DeepSeek-1214 cluster headed by `dell2` (dellbox1 @ .37).
+ * Opt in with ENABLE_JETSON_2=1, ENABLE_DELL1=1, or ENABLE_GOLD_SPARK=1.
  */
 const OPT_IN_UPSTREAMS: Record<string, string> = {
   "jetson-2": "ENABLE_JETSON_2",
   "dell1": "ENABLE_DELL1",
+  "gold-spark": "ENABLE_GOLD_SPARK",
 };
 
 /**

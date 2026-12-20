@@ -6,11 +6,11 @@ import logger from "../../logger.js";
  * kept as-is because callers' PROVIDER_VLLM_*_URL entries point at it).
  *
  * Members come from `VLLM_SHIM_POOL_MEMBERS` (comma-separated upstream names,
- * trimmed, empty entries dropped). The default is `gold-spark,dell2`:
- * `gold-spark` (`10.0.0.141:8000`) and `dell2` (`10.0.0.37:8888`, the Dell TP=2
- * cluster across `dellbox1`+`dellbox2`, whose sole API endpoint is `10.0.0.37`).
- * Set `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` only if `dell1` (`10.0.0.131`)
- * runs a standalone engine again.
+ * trimmed, empty entries dropped). The default is `dell2` (`10.0.0.37:8888`,
+ * physical `dellbox1`, the sole API head node of the 4× DGX Spark TP=4
+ * DeepSeek-1214 cluster across `dellbox1`, `dellbox2`, `msi-spark`, and
+ * `gold-spark`). Set `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` only if
+ * `gold-spark` (`10.0.0.141`) or `dell1` (`10.0.0.131`) runs standalone again.
  *
  * Load is `requests_running + requests_waiting` from each engine's `/metrics`
  * (`num_requests_running` / `num_requests_waiting` on vLLM and legacy
@@ -30,7 +30,7 @@ export interface PoolMember {
 }
 
 /** Pool used when `VLLM_SHIM_POOL_MEMBERS` is unset or empty. */
-const DEFAULT_POOL_MEMBERS = "gold-spark,dell2";
+const DEFAULT_POOL_MEMBERS = "dell2";
 
 const MEMBER_URL_DEFAULTS: Record<string, (env: NodeJS.ProcessEnv) => string> = {
   "gold-spark": (env) => env.VLLM_SHIM_GOLD_SPARK_URL || "http://10.0.0.141:8000",

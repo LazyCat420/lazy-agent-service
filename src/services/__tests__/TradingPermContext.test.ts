@@ -35,7 +35,7 @@ async function markupCall(name: string, t: string): Promise<{ name: string; args
   throw new Error("no markup tool call recovered");
 }
 
-beforeEach(() => { vi.stubEnv("TRADING_TOOL_CONTEXT_KEY", "offline-perm-key"); bridge.mockClear(); });
+beforeEach(() => { vi.stubEnv("TRADING_TOOL_CONTEXT_KEY", "offline-perm-key"); vi.stubEnv("ENABLE_GOLD_SPARK", "1"); bridge.mockClear(); });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 it("(a) an allowlisted call recovered from markup executes instead of PERMISSION_DENIED", async () => {

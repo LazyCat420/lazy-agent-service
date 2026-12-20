@@ -4,7 +4,7 @@ import { prepareToolContext, TOOL_CONTEXT_ARG, signToolContext } from "../Tradin
 import { VllmShimService } from "../vllm/VllmShimService.ts";
 import { prepareTradingRequest } from "../learning/TradingLearningBoundary.ts";
 import { dispatchTool } from "../ToolDispatch.ts";
-beforeEach(() => vi.stubEnv("TRADING_TOOL_CONTEXT_KEY", "offline-transport-key"));
+beforeEach(() => { vi.stubEnv("TRADING_TOOL_CONTEXT_KEY", "offline-transport-key"); vi.stubEnv("ENABLE_GOLD_SPARK", "1"); });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 function response() {
   const result = Object.assign(new EventEmitter(), {

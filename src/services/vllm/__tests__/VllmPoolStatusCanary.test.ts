@@ -108,11 +108,13 @@ function stubUpstreamFetch(specs: Record<string, UpstreamMockSpec>) {
 describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
   const prevEnableJetson2 = process.env.ENABLE_JETSON_2;
   const prevEnableDell1 = process.env.ENABLE_DELL1;
+  const prevEnableGoldSpark = process.env.ENABLE_GOLD_SPARK;
 
   beforeEach(() => {
     resetPoolState();
     delete process.env.ENABLE_JETSON_2;
     delete process.env.ENABLE_DELL1;
+    process.env.ENABLE_GOLD_SPARK = "1";
   });
 
   afterEach(() => {
@@ -127,6 +129,11 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
       delete process.env.ENABLE_DELL1;
     } else {
       process.env.ENABLE_DELL1 = prevEnableDell1;
+    }
+    if (prevEnableGoldSpark === undefined) {
+      delete process.env.ENABLE_GOLD_SPARK;
+    } else {
+      process.env.ENABLE_GOLD_SPARK = prevEnableGoldSpark;
     }
   });
 
@@ -303,5 +310,20 @@ describe("/vllm-shim/pool-status and /vllm-shim/canary", () => {
     const recovered = await getJson("/vllm-shim/canary");
     expect(recovered.statusCode).toBe(200);
     expect(recovered.body.healthy_generation_boxes).toBe(1);
+  });
+
+  it("omits gold-spark from pool-status by default when ENABLE_GOLD_SPARK is unset", async () => {
+    delete process.env.ENABLE_GOLD_SPARK;
+    stubUpstreamFetch({
+      [GOLD_SPARK]: { up: false },
+      [JETSON]: { models: ["Qwen4-35B-A3B-NVFP4"] },
+      [D131]: { up: false },
+      [D37]: { models: ["DeepSeek-V4.1-Flash-1214"], running: 1, waiting: 0 },
+    });
+
+    const { statusCode, body } = await getJson("/vllm-shim/pool-status");
+    expect(statusCode).toBe(200);
+    expect(body.upstreams.map((u) => u.name)).toEqual(["jetson", "dell2"]);
+    expect(body.healthy_generation_boxes).toBe(2);
   });
 });

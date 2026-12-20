@@ -848,16 +848,13 @@ describe("buildPoolMembers", () => {
     expect(members.map((m) => m.ip)).toEqual(["10.0.0.141", "10.0.0.37"]);
   });
 
-  it("includes gold-spark, dell2, and standalone dell1 in order for the 3-member compose default", () => {
+  it("defaults compose to the 4x Spark TP=4 head node dell2 and gates standalone gold-spark/dell1", () => {
     const members = buildPoolMembers("gold-spark,dell2,dell1", {});
-    expect(members.map((m) => ({ name: m.name, ip: m.ip }))).toEqual([
-      { name: "gold-spark", ip: "10.0.0.141" },
-      { name: "dell2", ip: "10.0.0.37" },
-      { name: "dell1", ip: "10.0.0.131" },
-    ]);
+    expect(members.map((m) => [m.name, m.ip])).toEqual([["gold-spark", "10.0.0.141"], ["dell2", "10.0.0.37"], ["dell1", "10.0.0.131"]]);
     const compose = readFileSync(new URL("../../../docker-compose.yml", import.meta.url), "utf8");
-    expect(compose).toContain("ENABLE_DELL1=${ENABLE_DELL1:-1}");
-    expect(compose).toContain("VLLM_SHIM_POOL_MEMBERS=${VLLM_SHIM_POOL_MEMBERS:-gold-spark,dell2,dell1}");
+    expect(compose).toContain("ENABLE_DELL1=${ENABLE_DELL1:-0}");
+    expect(compose).toContain("ENABLE_GOLD_SPARK=${ENABLE_GOLD_SPARK:-0}");
+    expect(compose).toContain("VLLM_SHIM_POOL_MEMBERS=${VLLM_SHIM_POOL_MEMBERS:-dell2}");
   });
 });
 
