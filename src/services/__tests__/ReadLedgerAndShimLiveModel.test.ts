@@ -95,6 +95,7 @@ describe("LocalToolRouter T2: read_ledger_entry read-only classification", () =>
 
 describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 404 auto-heal", () => {
   it("sets X-Vllm-Shim-Live-Model and rewrites mismatched/omitted model on non-stream JSON retry", async () => {
+    vi.stubEnv("ENABLE_GOLD_SPARK", "1");
     const fetchMock = vi
       .fn()
       // 1. Initial POST /v1/chat/completions -> 404 stale model

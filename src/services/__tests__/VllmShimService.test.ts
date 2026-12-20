@@ -195,6 +195,7 @@ describe("VllmShimService jetson routing (cycle-v3-1792387891)", () => {
         { headers: { "content-type": "application/json" } },
       ));
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("ENABLE_GOLD_SPARK", "1");
     const res = shimResponse();
     // Test doubles carry only the members handle() touches.
     await VllmShimService.handle(modelsRequest as unknown as ExpressRequest, res as unknown as ExpressResponse);
@@ -205,6 +206,7 @@ describe("VllmShimService jetson routing (cycle-v3-1792387891)", () => {
   it("does not retry a dead :8000 on :8080", async () => {
     const fetchMock = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("ENABLE_GOLD_SPARK", "1");
     const res = shimResponse();
     await VllmShimService.handle(modelsRequest as unknown as ExpressRequest, res as unknown as ExpressResponse);
     expect(res.statusCode).toBe(502);
@@ -415,6 +417,7 @@ describe("VllmShimService upstream fetch dispatcher", () => {
       ),
     );
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("ENABLE_GOLD_SPARK", "1");
     const res = Object.assign(new EventEmitter(), {
       statusCode: 200,
       headersSent: false,
@@ -456,6 +459,7 @@ describe("VllmShimService upstream fetch dispatcher", () => {
       });
     });
     vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("ENABLE_GOLD_SPARK", "1");
 
     await VllmShimService.resolveUpstreamServedModels("http://10.0.0.91:8000");
     await VllmShimService.resolveUpstreamActiveModel("http://10.0.0.91:8000");

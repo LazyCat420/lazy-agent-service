@@ -9,7 +9,7 @@ import { reconcileAaExtractions } from "../AaNoiseReconciler.ts";
 import { verifyFactsAgainstLedger } from "../FactLedgerVerifier.ts";
 import { findMissingLedgerFollowupSlots, runLinearDeskPipeline, type LinearDeskDeps } from "../LinearDeskPipeline.ts";
 import type { ExtractedFact, LedgerEntry, LinearDeskRequest } from "../types.ts";
-
+vi.hoisted(() => { process.env.VLLM_SHIM_POOL_MEMBERS = "gold-spark,dell2"; });
 const LEDGER: Record<string, LedgerEntry> = {
   fct_price_nvda: {
     fact_id: "fct_price_nvda",
