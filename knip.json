@@ -18,7 +18,8 @@
     "dist/**",
     "packages/**",
     "vendor/**",
-    ".worktrees/**"
+    ".worktrees/**",
+    ".saddle/**"
   ],
   "ignoreExportsUsedInFile": true,
   "include": [
