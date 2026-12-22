@@ -131,6 +131,17 @@ describe("OffloadPolicy", () => {
     expect((visible.rows[0] as { idx: number }).idx).toBe(0);
   });
 
+  it("terminates when every string is already at the minimum length", async () => {
+    // 200 strings of 120 characters plus "…" stay over budget, so the lists must give way.
+    const result = { rows: Array.from({ length: 200 }, () => ({ text: "y".repeat(500) })) };
+    const decision = await OffloadPolicy.apply(result, { store: tempStore() });
+    expect(decision.offloaded).toBe(true);
+    expect(decision.modelVisible.length).toBeLessThanOrEqual(DEFAULT_OFFLOAD_CAP_CHARS);
+    const visible = jsonVisible(decision.modelVisible) as { rows: { text: string }[] };
+    expect(visible.rows.length).toBeGreaterThan(0);
+    expect(visible.rows[0].text).toBe(`${"y".repeat(120)}…`);
+  });
+
   it("derives the same offload_id for the same content", async () => {
     const result = longText();
     const first = await OffloadPolicy.apply(result, { store: tempStore(), toolName: "same_tool" });

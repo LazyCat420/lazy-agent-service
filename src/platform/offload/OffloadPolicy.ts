@@ -242,7 +242,9 @@ function fitJson(root: Json, budget: number): Json | null {
     const size = pretty(value).length;
     if (size <= budget) return value;
     const over = size - budget;
-    const stringSlot = longestStringSlot(value, MIN_STRING_CHARS);
+    // A string cut to the minimum is MIN_STRING_CHARS plus "…". Only longer ones can still
+    // shrink; accepting that length again would re-cut the same string forever.
+    const stringSlot = longestStringSlot(value, MIN_STRING_CHARS + 1);
     if (stringSlot) {
       const current = stringSlot.get();
       const cutTo = Math.max(MIN_STRING_CHARS, current.length - over - SHORTEN_SLACK_CHARS);
