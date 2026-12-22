@@ -9,7 +9,7 @@ tools:
 # Repo Triage Skill
 
 1. **Reproduce** — run the single failing test file first, never the full suite:
-   `bunx vitest run <file> --exclude "**/.worktrees/**"`.
+   `bunx vitest run <file> --exclude "**/.worktrees/**" --exclude "**/.saddle/**"`.
 2. **Isolate** — read the failing assertion, then the smallest code path that
    feeds it. Do not open files speculatively.
 3. **Diagnose** — state the root cause in one sentence before editing anything.

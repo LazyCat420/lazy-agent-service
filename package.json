@@ -12,7 +12,7 @@
     "export:runtime-wire": "tsx scripts/export-runtime-wire.ts",
     "typecheck": "tsc --noEmit",
     "smoke:otel": "node scripts/otel-smoke.mjs",
-    "test": "vitest run --exclude \"**/.worktrees/**\"",
+    "test": "vitest run --exclude \"**/.worktrees/**\" --exclude \"**/.saddle/**\"",
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "format": "prettier --write \"src/**/*.ts\"",
