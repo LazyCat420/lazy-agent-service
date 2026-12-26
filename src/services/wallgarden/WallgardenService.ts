@@ -447,7 +447,7 @@ const WG_BRACKETED_RELEASE_PATTERN =
   "(?:\\(\\s*(?:official\\s+)?(?:audio|video|music\\s+video|lyrics?\\s+video|visualizer|lyrics?)(?:\\s+(?:hd|4k|hq))?\\s*\\)|\\[\\s*(?:official\\s+)?(?:audio|video|music\\s+video|lyrics?\\s+video|visualizer|lyrics?)(?:\\s+(?:hd|4k|hq))?\\s*\\])";
 export const WG_BRACKETED_RELEASE_RE = new RegExp(WG_BRACKETED_RELEASE_PATTERN, "i");
 const TOPIC_SINGLE_SONG_RE =
-  /\b(?:(?:official(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?|solo\s+track|jazz\s+standard|lyrics?\s+video|anthem)\b|(?:music\s+video|lyrics?)(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$)/i;
+  /\b(?:(?:official(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?|solo\s+track|jazz\s+standard|lyrics?\s+video|anthem)\b|(?:music\s+video|lyrics?)(?:\s*(?:[([]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[)\]])?)?\s*$)/i;
 const TOPIC_ACADEMIC_SUFFIX_RE =
   /\b(analysis|studies|methods|techniques|systems|protocols|principles|methodology|instrumentation|management|theory|commentary|interviews|optimization|development|control|science)\s*$/i;
 const TOPIC_ACADEMIC_ALLOWLIST = new Set(
@@ -456,7 +456,7 @@ const TOPIC_ACADEMIC_ALLOWLIST = new Set(
     "data science|operating systems|distributed systems|embedded systems|motion control").split("|"),
 );
 const TOPIC_SINGLE_CLIP_RE =
-  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream)\s+clips)(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)|[\(\[]\s*clip(?:\s+(?:hd|4k|hq))?\s*[\)\]](?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+)/i;
+  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream)\s+clips)(?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$)|[([]\s*clip(?:\s+(?:hd|4k|hq))?\s*[)\]](?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-/]+[\s\-/]+vs(?:\.[\s\-/]*|[\s\-/]+)[^\s\-/]+)/i;
 
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
