@@ -557,6 +557,24 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     ];
     expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
   });
+
+  it("rejects bracketed clip suffixes while preserving era/genre movie clips", () => {
+    const rejected = [
+      "seinfeld pilot (clip)",
+      "seinfeld [clip] hd",
+      "seinfeld (clip) [hd]",
+      "movie clips",
+      "tv clips",
+    ];
+    for (const p of rejected.slice(0, 3)) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "90s horror movie clips",
+      "70s kung-fu movie clips",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
 });
 
 describe("extractVideoTopics canonicalization helpers", () => {
