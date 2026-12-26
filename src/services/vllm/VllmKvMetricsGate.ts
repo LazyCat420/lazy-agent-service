@@ -113,6 +113,15 @@ function resolveGateMember(
   throw new Error(`Unknown vLLM metrics gate target: "${target}"`);
 }
 
+export interface KvGateOptions {
+  maxQueueDepth?: number;
+  timeoutMs?: number;
+  pollMs?: number;
+  signal?: AbortSignal;
+  /** Number of local in-flight reservations already held by this caller to exclude from capacity checks. */
+  excludeLocalReservations?: number;
+}
+
 /**
  * Evaluate the cached (1s TTL) `/metrics` queue depth (`running + waiting`)
  * plus any local requests admitted since the last scrape against the KV ceiling.
@@ -121,10 +130,11 @@ export async function evaluateKvMetricsGate(
   reader: KvMetricsGaugeReader,
   target?: PoolMember | string,
   maxQueueDepth?: number,
+  excludeLocalReservations = 0,
 ): Promise<KvMetricsGateStatus> {
   const member = resolveGateMember(target, reader.poolMembers);
   const sample = await reader.readGauges(member);
-  const localCurrent = reader.localInFlight?.(member.name) ?? 0;
+  const localCurrent = Math.max(0, (reader.localInFlight?.(member.name) ?? 0) - excludeLocalReservations);
   const localDelta = Math.max(0, localCurrent - (sample.inFlightAtScrape ?? 0));
   const queueDepth = sample.running + sample.waiting + localDelta;
   const limit = resolveKvMaxQueueDepth(maxQueueDepth);
@@ -147,18 +157,14 @@ export async function evaluateKvMetricsGate(
 export async function waitKvMetricsGate(
   reader: KvMetricsGaugeReader,
   target?: PoolMember | string,
-  opts?: {
-    maxQueueDepth?: number;
-    timeoutMs?: number;
-    pollMs?: number;
-    signal?: AbortSignal;
-  },
+  opts?: KvGateOptions,
 ): Promise<KvMetricsGateStatus> {
   const timeoutMs = resolveKvGateTimeoutMs(opts?.timeoutMs);
   const pollMs = resolveKvGatePollMs(opts?.pollMs);
   const deadline = Date.now() + Math.max(0, timeoutMs);
+  const exclude = opts?.excludeLocalReservations ?? 0;
 
-  let status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth);
+  let status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth, exclude);
   while (!status.allowed && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     await sleepWithAbort(
@@ -166,7 +172,7 @@ export async function waitKvMetricsGate(
       opts?.signal,
       "Aborted while waiting for KV metrics gate",
     );
-    status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth);
+    status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth, exclude);
   }
   return status;
 }
@@ -178,12 +184,7 @@ export async function waitKvMetricsGate(
 export async function enforceKvMetricsGateWithReader(
   reader: KvMetricsGaugeReader,
   target?: PoolMember | string,
-  opts?: {
-    maxQueueDepth?: number;
-    timeoutMs?: number;
-    pollMs?: number;
-    signal?: AbortSignal;
-  },
+  opts?: KvGateOptions,
 ): Promise<KvMetricsGateStatus> {
   const status = await waitKvMetricsGate(reader, target, opts);
   if (!status.allowed) {

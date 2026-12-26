@@ -8,6 +8,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { GOLD_SPARK_DEFAULT_URL } from "../../src/services/vllm/VllmTopology.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let QUESTIONS = JSON.parse(readFileSync(resolve(HERE, "questions.json"), "utf8"));
@@ -15,7 +16,7 @@ let RUBRIC = QUESTIONS.rubric;
 let QUESTIONS_LIST = QUESTIONS.questions;
 
 const LAS_URL = process.env.LAS_URL || "http://10.0.0.16:5591";
-const JUDGE_URL = process.env.JUDGE_URL || "http://10.0.0.141:8001/v1/chat/completions";
+const JUDGE_URL = process.env.JUDGE_URL || `${GOLD_SPARK_DEFAULT_URL}/v1/chat/completions`;
 const JUDGE_MODEL = process.env.JUDGE_MODEL || "GLM-5.3-Flash-EXL3-TF";
 const RUN_TIMEOUT_MS = 660_000;
 

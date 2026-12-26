@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import logger from "../../logger.js";
-import { resolveUpstreamAlias, resolveUpstreamUrl } from "./VllmTopology.ts";
+import { resolveUpstreamAlias, resolveUpstreamMember } from "./VllmTopology.ts";
 import {
   DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, enforceKvMetricsGateWithReader,
   evaluateKvMetricsGate, isKvGatedMember, resolveKvGatePollMs, resolveKvGateTimeoutMs,
-  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvMetricsGateStatus,
+  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
 } from "./VllmKvMetricsGate.ts";
 
 /**
@@ -44,20 +44,13 @@ export function buildPoolMembers(
   for (const rawName of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
     const name = resolveUpstreamAlias(rawName);
     if (seen.has(name)) continue;
-    const url = POOL_MEMBER_ALLOWLIST.has(name) ? resolveUpstreamUrl(name, env) : null;
-    if (!url) {
-      logger.warn(`[VllmPool] unknown pool member "${name}" in VLLM_SHIM_POOL_MEMBERS; skipping`);
-      continue;
-    }
-    let ip: string;
-    try {
-      ip = new URL(url).hostname;
-    } catch {
-      logger.warn(`[VllmPool] unparsable URL for pool member "${name}": ${url}; skipping`);
+    const member = POOL_MEMBER_ALLOWLIST.has(name) ? resolveUpstreamMember(name, env) : null;
+    if (!member) {
+      logger.warn(`[VllmPool] unknown or invalid pool member "${rawName}" in VLLM_SHIM_POOL_MEMBERS; skipping`);
       continue;
     }
     seen.add(name);
-    members.push({ name, url, ip });
+    members.push(member);
   }
   // A spec whose every entry was skipped would leave selection with nothing to
   // pick; fall back to the known-good default rather than crash per request.
@@ -543,13 +536,10 @@ async function buildFallbackPoolSelection(params: {
       `failed one (${fallback.name} / ${fallback.ip}) instead of shedding the request`,
   );
   if (isKvGatedMember(fallback) && resolveKvMaxQueueDepth() > 0) {
-    await enforceKvMetricsGate(fallback, {
-      timeoutMs: resolveKvGateTimeoutMs(),
-      pollMs: resolveKvGatePollMs(),
-      signal: params.signal,
-    });
+    await reserveKvGatedMember(fallback, params.signal);
+  } else {
+    acquirePoolInFlight(fallback.name);
   }
-  acquirePoolInFlight(fallback.name);
   return {
     member: fallback,
     candidates: [fallback],
@@ -650,16 +640,11 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
   if (candidates.length === 0) candidates = [...live];
 
   const { chosen, sameBoxFallback } = choosePoolCandidate(candidates, loads, sessionKey, preferred);
-  const kvLimit = resolveKvMaxQueueDepth();
-  if (kvLimit > 0 && isKvGatedMember(chosen)) {
-    await enforceKvMetricsGate(chosen, {
-      maxQueueDepth: kvLimit,
-      timeoutMs: resolveKvGateTimeoutMs(),
-      pollMs: resolveKvGatePollMs(),
-      signal: req.signal,
-    });
+  if (resolveKvMaxQueueDepth() > 0 && isKvGatedMember(chosen)) {
+    await reserveKvGatedMember(chosen, req.signal);
+  } else {
+    acquirePoolInFlight(chosen.name);
   }
-  acquirePoolInFlight(chosen.name);
   if (sessionKey) rememberAffinity(sessionKey, chosen.name);
   const ordered = [chosen, ...candidates.filter((m) => m.name !== chosen.name)];
   return { member: chosen, candidates: ordered, loads, sessionKey, preferred, sameBoxFallback, modelsByMember };
@@ -722,13 +707,28 @@ export const checkKvMetricsGate = (target?: PoolMember | string, maxQueueDepth?:
   evaluateKvMetricsGate(kvGateReader, target, maxQueueDepth);
 
 /** Wait until the cached `/metrics` queue depth drops below `maxQueueDepth`. */
-export const waitForKvMetricsGate = (
-  target?: PoolMember | string,
-  opts?: { maxQueueDepth?: number; timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
-) => waitKvMetricsGate(kvGateReader, target, opts);
+export const waitForKvMetricsGate = (target?: PoolMember | string, opts?: KvGateOptions) =>
+  waitKvMetricsGate(kvGateReader, target, opts);
 
 /** Wait for the KV metrics gate and throw `KvGateTimeoutError` if still saturated. */
-export const enforceKvMetricsGate = (
-  target?: PoolMember | string,
-  opts?: { maxQueueDepth?: number; timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
-) => enforceKvMetricsGateWithReader(kvGateReader, target, opts);
+export const enforceKvMetricsGate = (target?: PoolMember | string, opts?: KvGateOptions) =>
+  enforceKvMetricsGateWithReader(kvGateReader, target, opts);
+
+/** Atomically check the KV gate and claim a local in-flight slot so concurrent bursts cannot overrun the cap. */
+async function reserveKvGatedMember(member: PoolMember, signal?: AbortSignal): Promise<void> {
+  const limit = resolveKvMaxQueueDepth();
+  const timeoutMs = resolveKvGateTimeoutMs();
+  const pollMs = resolveKvGatePollMs();
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    const remaining = Math.max(0, deadline - Date.now());
+    await enforceKvMetricsGate(member, { maxQueueDepth: limit, timeoutMs: remaining, pollMs, signal });
+    const cached = gaugeCache.get(member.name);
+    const localDelta = Math.max(0, (inFlight.get(member.name) || 0) - (cached?.inFlightAtScrape ?? 0));
+    const depth = (cached?.running ?? 0) + (cached?.waiting ?? 0) + localDelta;
+    if (limit <= 0 || depth < limit) {
+      acquirePoolInFlight(member.name);
+      return;
+    }
+  }
+}

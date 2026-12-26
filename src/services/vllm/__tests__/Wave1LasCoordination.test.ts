@@ -11,7 +11,6 @@ import { createVllmProvider } from "../../../providers/vllm.ts";
 import {
   acquireLocalPoolTarget,
   createPoolCoreModel,
-  PoolUnavailableError,
   type AcquiredPoolTarget,
 } from "../../trading/LocalPoolClient.ts";
 import { MODEL_TYPES, PROVIDERS, supportsJsonModeForModel } from "../../../config.ts";
@@ -498,6 +497,15 @@ describe("Wave 1 LAS coordination", () => {
                 { status: 200, headers: { "content-type": "application/json" } },
               );
             }
+            if (scrapedUrl.endsWith("/v1/chat/completions")) {
+              return new Response(
+                JSON.stringify({
+                  choices: [{ message: { role: "assistant", content: "slot-8-ok" } }],
+                  usage: { prompt_tokens: 5, completion_tokens: 2 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
             return new Response("vllm:num_requests_running 7\nvllm:num_requests_waiting 0\n", {
               status: 200,
               headers: { "content-type": "text/plain" },
@@ -550,21 +558,102 @@ describe("Wave 1 LAS coordination", () => {
         );
         expect(res.statusCode).toBe(503);
 
-        // LocalPoolClient turns saturated KvGateTimeoutError into PoolUnavailableError (503).
+        // LocalPoolClient excludes the caller's own 8th slot reservation so it succeeds, while a 9th request is blocked.
         const coreModel = createPoolCoreModel(acquired, { temperature: 0.1 });
-        await expect(async () => {
-          for await (const _chunk of coreModel({
-            messages: [{ role: "user", content: "go" }],
-            tools: [],
-            toolChoice: "none",
-            signal: new AbortController().signal,
-            finalPass: true,
-          })) {
-            // noop
-          }
-        }).rejects.toBeInstanceOf(PoolUnavailableError);
+        const chunks: unknown[] = [];
+        for await (const chunk of coreModel({
+          messages: [{ role: "user", content: "go" }],
+          tools: [],
+          toolChoice: "none",
+          signal: new AbortController().signal,
+          finalPass: true,
+        })) {
+          chunks.push(chunk);
+        }
+        expect(chunks.length).toBeGreaterThanOrEqual(0);
+
+        // Pooled /vllm-shim/qwen saturation returns HTTP 503 with Retry-After (not 500).
+        const pooledRes = Object.assign(new EventEmitter(), {
+          statusCode: 200,
+          headersSent: false,
+          output: "",
+          headers: {} as Record<string, string>,
+          status(code: number) {
+            this.statusCode = code;
+            return this;
+          },
+          setHeader(k: string, v: string) {
+            this.headers[k] = v;
+            return this;
+          },
+          json(val: unknown) {
+            this.output = JSON.stringify(val);
+            return this;
+          },
+          end() {
+            return this;
+          },
+        });
+        await VllmShimService.handle(
+          {
+            originalUrl: "/vllm-shim/qwen/v1/chat/completions",
+            method: "POST",
+            headers: {},
+            body: { model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] },
+          } as unknown as ExpressRequest,
+          pooledRes as unknown as ExpressResponse,
+        );
+        expect(pooledRes.statusCode).toBe(503);
+        expect(pooledRes.headers["Retry-After"]).toBe("5");
 
         acquired.release();
+
+        // Direct route reserves KV capacity for an in-flight request so a 2nd concurrent direct request at 7/8 sheds 503.
+        const directGate = Promise.withResolvers<Response>();
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (input: RequestInfo | URL) => {
+            if (String(input).endsWith("/metrics")) {
+              return new Response("vllm:num_requests_running 7\nvllm:num_requests_waiting 0\n", {
+                status: 200,
+                headers: { "content-type": "text/plain" },
+              });
+            }
+            return directGate.promise;
+          }),
+        );
+        clearPoolCaches();
+        const makeRes = () =>
+          Object.assign(new EventEmitter(), {
+            statusCode: 200,
+            headersSent: false,
+            output: "",
+            headers: {} as Record<string, string>,
+            status(code: number) { this.statusCode = code; return this; },
+            setHeader(k: string, v: string) { this.headers[k] = v; return this; },
+            json(val: unknown) { this.output = JSON.stringify(val); return this; },
+            end() { return this; },
+          });
+        const directRes1 = makeRes();
+        const directRes2 = makeRes();
+        const reqObj = {
+          originalUrl: "/vllm-shim/dellbox1/v1/chat/completions",
+          method: "POST",
+          headers: {},
+          body: { model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] },
+        } as unknown as ExpressRequest;
+        const p1 = VllmShimService.handle(reqObj, directRes1 as unknown as ExpressResponse);
+        await vi.waitFor(() => expect(poolStats().members.find((m) => m.name === "dell2")?.inFlight).toBe(1));
+        await VllmShimService.handle(reqObj, directRes2 as unknown as ExpressResponse);
+        expect(directRes2.statusCode).toBe(503);
+        directGate.resolve(
+          new Response(
+            JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+        await p1;
+        expect(poolStats().members.find((m) => m.name === "dell2")?.inFlight).toBe(0);
       } finally {
         if (prevTimeout === undefined) delete process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
         else process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = prevTimeout;

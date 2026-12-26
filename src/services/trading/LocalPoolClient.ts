@@ -494,6 +494,7 @@ async function executeCandidateCompletion(opts: {
       timeoutMs: Math.min(semWaitMs, resolveKvGateTimeoutMs()),
       pollMs: resolveKvGatePollMs(),
       signal: callSignal,
+      excludeLocalReservations: idx === 0 ? 1 : 0,
     });
   }
   const sem = VllmShimService.semaphoreFor(candidate.name);

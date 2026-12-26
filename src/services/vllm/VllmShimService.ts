@@ -6,9 +6,9 @@ import { TradingToolStream, bindToolResponse } from "../TradingToolStream.ts";
 import { filterTradingPayload, recordPayload, recordProviderSnapshot } from "../learning/TradingLearningBoundary.ts";
 import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
-  POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels, extractPreferredMember,
-  markPoolMemberDown, poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs,
-  poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
+  KvGateTimeoutError, POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels,
+  extractPreferredMember, markPoolMemberDown, poolMemberCooldownMs, poolMemberDown,
+  poolProbeTimeoutMs, poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
   releasePoolInFlight, selectPoolMember, waitForKvMetricsGate,
   type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
@@ -995,44 +995,73 @@ export class VllmShimService {
     return { handled: false, body: nextBody, toolContextToken };
   }
 
+  private static sendKvGateShed(
+    res: Response,
+    upstreamName: string,
+    queueDepth: number,
+    maxQueueDepth: number,
+  ): void {
+    this.queueStats.shed += 1;
+    res
+      .status(503)
+      .setHeader("Retry-After", "5")
+      .json({
+        error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${queueDepth}, limit=${maxQueueDepth}). Retry.`,
+      });
+  }
+
   private static async acquireUpstreamGate(
     isGated: boolean,
     upstreamName: string,
     originalPath: string,
     res: Response,
+    holdsPoolReservation = false,
   ): Promise<{ shed: boolean; release: (() => void) | null }> {
     if (!isGated) return { shed: false, release: null };
+    let kvReserved = false;
     if (isKvGatedMember({ name: upstreamName }) && resolveKvMaxQueueDepth() > 0) {
       const kvGate = await waitForKvMetricsGate(upstreamName, {
         maxQueueDepth: resolveKvMaxQueueDepth(),
         timeoutMs: resolveKvGateTimeoutMs(),
         pollMs: resolveKvGatePollMs(),
+        excludeLocalReservations: holdsPoolReservation ? 1 : 0,
       });
       if (!kvGate.allowed) {
-        this.queueStats.shed += 1;
-        res
-          .status(503)
-          .setHeader("Retry-After", "5")
-          .json({
-            error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${kvGate.queueDepth}, limit=${kvGate.maxQueueDepth}). Retry.`,
-          });
+        this.sendKvGateShed(res, upstreamName, kvGate.queueDepth, kvGate.maxQueueDepth);
         return { shed: true, release: null };
       }
+      if (!holdsPoolReservation) {
+        acquirePoolInFlight(upstreamName);
+        kvReserved = true;
+      }
     }
+    const releaseKv = () => {
+      if (kvReserved) {
+        kvReserved = false;
+        releasePoolInFlight(upstreamName);
+      }
+    };
     const sem = this.semaphoreFor(upstreamName);
-    if (!sem) return { shed: false, release: null };
+    if (!sem) return { shed: false, release: kvReserved ? releaseKv : null };
 
     const waitStart = Date.now();
     try {
-      const release = await sem.acquire(QUEUE_TIMEOUT_MS);
+      const releaseSem = await sem.acquire(QUEUE_TIMEOUT_MS);
       const waited = Date.now() - waitStart;
       this.queueStats.admitted += 1;
       this.queueStats.waitedMs += waited;
       this.queueStats.worstWaitMs = Math.max(this.queueStats.worstWaitMs, waited);
       this.queueStats.worstDepth = Math.max(this.queueStats.worstDepth, sem.queued);
       this.reportQueue();
-      return { shed: false, release };
+      return {
+        shed: false,
+        release: () => {
+          releaseSem();
+          releaseKv();
+        },
+      };
     } catch (e: any) {
+      releaseKv();
       this.queueStats.shed += 1;
       logger.warn(
         `[VllmShim] SHED ${originalPath} on ${upstreamName}: ${e.message}. ` +
@@ -1532,7 +1561,16 @@ export class VllmShimService {
     const preparedBody = await this.prepareProxyBody(req, res, basePath);
     if (preparedBody.handled) return;
 
-    const selection = await selectPoolMember({ body: preparedBody.body, headers: req.headers });
+    let selection: PoolSelection;
+    try {
+      selection = await selectPoolMember({ body: preparedBody.body, headers: req.headers });
+    } catch (err) {
+      if (err instanceof KvGateTimeoutError) {
+        this.sendKvGateShed(res, err.status.member, err.status.queueDepth, err.status.maxQueueDepth);
+        return;
+      }
+      throw err;
+    }
     await this.proxyPrepared(
       req,
       res,
@@ -1602,7 +1640,13 @@ export class VllmShimService {
     try {
       for (let i = 0; i < attempts.length; i++) {
         const member = attempts[i];
-        const gate = await this.acquireUpstreamGate(isGated, member.name, originalPath, res);
+        const gate = await this.acquireUpstreamGate(
+          isGated,
+          member.name,
+          originalPath,
+          res,
+          heldMember === member.name,
+        );
         if (gate.shed) return;
         const upstreamAbortController = new AbortController();
         const targetUrl = `${member.url}${originalPath}`;
