@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearEmbeddingCache,
@@ -6,10 +8,17 @@ import {
 } from "../../EmbeddingGemma2Client.ts";
 import { reembedCorpus, type CorpusCollection, type CorpusDefinition } from "../../EmbeddingCorpusService.ts";
 import { createVllmProvider } from "../../../providers/vllm.ts";
-import { createPoolCoreModel, type AcquiredPoolTarget } from "../../trading/LocalPoolClient.ts";
+import {
+  acquireLocalPoolTarget,
+  createPoolCoreModel,
+  PoolUnavailableError,
+  type AcquiredPoolTarget,
+} from "../../trading/LocalPoolClient.ts";
 import { MODEL_TYPES, PROVIDERS, supportsJsonModeForModel } from "../../../config.ts";
+import { ChatRequestSchema } from "../../../types/schemas.ts";
 import { getModelProfile, modelFamilyOf } from "../../../platform/models/ModelProfiles.ts";
 import {
+  KvGateTimeoutError,
   acquirePoolInFlight,
   buildPoolMembers,
   checkKvMetricsGate,
@@ -310,6 +319,15 @@ describe("Wave 1 LAS coordination", () => {
       expect(supportsJsonModeForModel(MODEL_TYPES.CONVERSATION, PROVIDERS.OPENAI)).toBe(true);
       expect(supportsJsonModeForModel(MODEL_TYPES.CONVERSATION, PROVIDERS.GOOGLE)).toBe(true);
       expect(supportsJsonModeForModel(MODEL_TYPES.EMBED, PROVIDERS.VLLM)).toBe(false);
+
+      const parsed = ChatRequestSchema.parse({
+        provider: "vllm",
+        model: "DeepSeek-V4.1-Flash-1214",
+        messages: [{ role: "user", content: "hi" }],
+        responseFormat: "json_schema",
+        responseSchema: { name: "signal", schema: { type: "object" } },
+      });
+      expect(parsed.responseSchema).toEqual({ name: "signal", schema: { type: "object" } });
     });
   });
 
@@ -456,7 +474,103 @@ describe("Wave 1 LAS coordination", () => {
       const profile = getModelProfile("Inkling-2-Small");
       expect(profile.family).toBe("inkling");
       expect(profile.contextWindow).toBe(524_288);
-      expect(profile.efforts).toEqual(["none", "low", "medium", "high"]);
+      expect(profile.efforts).toEqual(["none", "minimal", "low", "medium", "high", "xhigh"]);
+    });
+
+    it("throws KvGateTimeoutError / sheds 503 when saturated past timeout, accounts for local bursts, rejects unknown targets, and preserves canonical pin", async () => {
+      const prevTimeout = process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+      const prevPoll = process.env.VLLM_POOL_KV_GATE_POLL_MS;
+      process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = "0";
+      process.env.VLLM_POOL_KV_GATE_POLL_MS = "10";
+      try {
+        await expect(checkKvMetricsGate("unknown-box-xyz", 8)).rejects.toThrow(
+          /Unknown vLLM metrics gate target/,
+        );
+
+        let scrapedUrl = "";
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (input: RequestInfo | URL) => {
+            scrapedUrl = String(input);
+            if (scrapedUrl.endsWith("/v1/models")) {
+              return new Response(
+                JSON.stringify({ object: "list", data: [{ id: "DeepSeek-V4.1-Flash-1214" }] }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            return new Response("vllm:num_requests_running 7\nvllm:num_requests_waiting 0\n", {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+            });
+          }),
+        );
+
+        // Named canonical target resolves to its own box rather than silently hitting dell2.
+        const dellbox2Gate = await checkKvMetricsGate("dellbox2", 8);
+        expect(dellbox2Gate.url).toBe("http://10.0.0.131:8888");
+
+        // Canonical pin "dellbox1" selecting dell2 must not report sameBoxFallback.
+        const acquired = await acquireLocalPoolTarget("dellbox1");
+        expect(acquired.member.name).toBe("dell2");
+        expect(acquired.sameBoxFallback).toBe(false);
+
+        // Local burst admission within the 1s TTL pushes effective queueDepth to 8 -> blocked.
+        await expect(selectPoolMember({ body: {} })).rejects.toBeInstanceOf(KvGateTimeoutError);
+
+        // Direct alias route also enforces the KV gate and sheds with 503 when saturated.
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: 200,
+          headersSent: false,
+          output: "",
+          headers: {} as Record<string, string>,
+          status(code: number) {
+            this.statusCode = code;
+            return this;
+          },
+          setHeader(k: string, v: string) {
+            this.headers[k] = v;
+            return this;
+          },
+          json(val: unknown) {
+            this.output = JSON.stringify(val);
+            return this;
+          },
+          end() {
+            return this;
+          },
+        });
+        await VllmShimService.handle(
+          {
+            originalUrl: "/vllm-shim/dellbox1/v1/chat/completions",
+            method: "POST",
+            headers: {},
+            body: { model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] },
+          } as unknown as ExpressRequest,
+          res as unknown as ExpressResponse,
+        );
+        expect(res.statusCode).toBe(503);
+
+        // LocalPoolClient turns saturated KvGateTimeoutError into PoolUnavailableError (503).
+        const coreModel = createPoolCoreModel(acquired, { temperature: 0.1 });
+        await expect(async () => {
+          for await (const _chunk of coreModel({
+            messages: [{ role: "user", content: "go" }],
+            tools: [],
+            toolChoice: "none",
+            signal: new AbortController().signal,
+            finalPass: true,
+          })) {
+            // noop
+          }
+        }).rejects.toBeInstanceOf(PoolUnavailableError);
+
+        acquired.release();
+      } finally {
+        if (prevTimeout === undefined) delete process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+        else process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = prevTimeout;
+        if (prevPoll === undefined) delete process.env.VLLM_POOL_KV_GATE_POLL_MS;
+        else process.env.VLLM_POOL_KV_GATE_POLL_MS = prevPoll;
+      }
     });
 
     it("reconciles gold-spark default URL to :8001 and resolves canonical aliases alongside legacy dell1/dell2", () => {

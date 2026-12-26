@@ -24,7 +24,7 @@ services:
       # `10.0.0.37:8888`). LAS instances vllm-4 / vllm-5 point at the shared
       # `/vllm-shim/qwen` pool (model IDs discovered live via `/v1/models`).
       # `dell1` (`10.0.0.131:8888`, physical dellbox2) and `gold-spark`
-      # (`10.0.0.141:8000`, LAS vllm-2) are worker ranks with no standalone API
+      # (`10.0.0.141:8001`, LAS vllm-2) are worker ranks with no standalone API
       # port; set ENABLE_DELL1=1 / ENABLE_GOLD_SPARK=1 only in standalone mode.
       - ENABLE_DELL1=${ENABLE_DELL1:-0}
       - ENABLE_GOLD_SPARK=${ENABLE_GOLD_SPARK:-0}

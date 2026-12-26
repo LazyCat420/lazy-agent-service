@@ -15,7 +15,7 @@ let RUBRIC = QUESTIONS.rubric;
 let QUESTIONS_LIST = QUESTIONS.questions;
 
 const LAS_URL = process.env.LAS_URL || "http://10.0.0.16:5591";
-const JUDGE_URL = process.env.JUDGE_URL || "http://10.0.0.141:8000/v1/chat/completions";
+const JUDGE_URL = process.env.JUDGE_URL || "http://10.0.0.141:8001/v1/chat/completions";
 const JUDGE_MODEL = process.env.JUDGE_MODEL || "GLM-5.3-Flash-EXL3-TF";
 const RUN_TIMEOUT_MS = 660_000;
 

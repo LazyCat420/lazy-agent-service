@@ -1,14 +1,16 @@
 import logger from "../../logger.js";
 import type { ChatMessage, StreamChunk } from "../../types/provider.ts";
 import type { CoreModel, CoreModelRequest } from "../../core/loop/types.ts";
+import { resolveOpenAIResponseFormat } from "../../utils/openai-compat.ts";
 import {
+  KvGateTimeoutError,
   acquirePoolInFlight,
+  enforceKvMetricsGate,
   markPoolMemberDown,
   pickPoolModel,
   recordPoolServed,
   releasePoolInFlight,
   selectPoolMember,
-  waitForKvMetricsGate,
   type PoolMember,
 } from "../vllm/VllmPool.ts";
 import {
@@ -16,6 +18,7 @@ import {
   resolveKvGatePollMs,
   resolveKvGateTimeoutMs,
 } from "../vllm/VllmKvMetricsGate.ts";
+import { resolveUpstreamAlias } from "../vllm/VllmTopology.ts";
 import { QueueTimeoutError, VllmShimService } from "../vllm/VllmShimService.ts";
 
 const SHIM_QUEUE_TIMEOUT_MS = 120_000;
@@ -143,12 +146,13 @@ function buildAcquiredPoolTarget(params: {
   const fallbackCandidates = selection.candidates.filter((m) => m.name !== candidate.name);
   let released = false;
   const ownedSlots = new Set<string>(heldNameRef.current ? [heldNameRef.current] : []);
+  const normalizedPreferred = preferredMember ? resolveUpstreamAlias(preferredMember) : undefined;
   const acquired: AcquiredPoolTarget = {
     member: candidate,
     modelId,
     sameBoxFallback:
       Boolean(selection.sameBoxFallback) ||
-      (Boolean(preferredMember) && candidate.name !== preferredMember),
+      (Boolean(normalizedPreferred) && candidate.name !== normalizedPreferred),
     fallbackCandidates,
     modelsByMember: selection.modelsByMember,
     claimFallbackSlot: (memberName: string) => {
@@ -255,14 +259,12 @@ function buildCompletionPayload(
   if (typeof params.seed === "number") {
     payload.seed = params.seed;
   }
-  if (params.responseFormat) {
-    if (typeof params.responseFormat === "object" && typeof params.responseFormat.type === "string" && params.responseFormat.type) {
-      payload.response_format = params.responseFormat;
-    } else if (params.responseFormat === "json_object") {
-      payload.response_format = { type: "json_object" };
-    } else if (params.responseFormat === "json_schema" && params.responseSchema) {
-      payload.response_format = { type: "json_schema", json_schema: params.responseSchema };
-    }
+  const responseFormat = resolveOpenAIResponseFormat(
+    params.responseFormat,
+    params.responseSchema,
+  );
+  if (responseFormat) {
+    payload.response_format = responseFormat;
   }
   if (request.tools.length > 0 && request.toolChoice !== "none") {
     payload.tools = request.tools.map((t) => ({
@@ -388,7 +390,13 @@ function hasFailoverBudget(deadlineAtMs?: number): boolean {
 
 function isRetryablePoolFailure(err: unknown, callerAborted: boolean): boolean {
   if (callerAborted) return false;
-  if (err instanceof QueueTimeoutError || err instanceof PoolUnavailableError) return true;
+  if (
+    err instanceof QueueTimeoutError ||
+    err instanceof KvGateTimeoutError ||
+    err instanceof PoolUnavailableError
+  ) {
+    return true;
+  }
   if (err instanceof HttpStatusError) return err.status >= 500;
   if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) return true;
   return err instanceof TypeError || (err instanceof Error && /fetch|network|timeout|ECONN|EHOST|socket/i.test(err.message));
@@ -415,7 +423,9 @@ function normalizePoolFailure(
     return new PipelineTimeoutError(err instanceof Error && err.message ? err.message : "Linear pipeline deadline exceeded");
   }
   if (err instanceof PoolUnavailableError || err instanceof PipelineTimeoutError) return err;
-  if (err instanceof QueueTimeoutError) return new PoolUnavailableError(err.message);
+  if (err instanceof QueueTimeoutError || err instanceof KvGateTimeoutError) {
+    return new PoolUnavailableError(err.message);
+  }
   if (err instanceof HttpStatusError) return err.status >= 500 ? new PoolUnavailableError(err.message) : err;
   if (err instanceof DOMException && err.name === "TimeoutError") {
     return new PipelineTimeoutError(err.message || "vLLM request timed out");
@@ -480,7 +490,7 @@ async function executeCandidateCompletion(opts: {
 
   const url = `${candidate.url.replace(/\/$/, "")}/v1/chat/completions`;
   if (isKvGatedMember(candidate)) {
-    await waitForKvMetricsGate(candidate, {
+    await enforceKvMetricsGate(candidate, {
       timeoutMs: Math.min(semWaitMs, resolveKvGateTimeoutMs()),
       pollMs: resolveKvGatePollMs(),
       signal: callSignal,

@@ -124,7 +124,7 @@ const FAMILY_TRAITS: Record<ModelFamily, FamilyTraits> = {
   mistral: { efforts: null, contextWindow: 131_072 },
   deepseek: { efforts: ["none", "low", "medium", "high"], contextWindow: 163_840 },
   glm: { efforts: ["none", "low", "medium", "high"], contextWindow: 131_072 },
-  inkling: { efforts: ["none", "low", "medium", "high"], contextWindow: 524_288 },
+  inkling: { efforts: ["none", "minimal", "low", "medium", "high", "xhigh"], contextWindow: 524_288 },
   // Claude 4.7+: adaptive thinking / locked sampling — no sampling at all.
   claude: {
     rejectedParameters: ["temperature", "topP", "topK"],

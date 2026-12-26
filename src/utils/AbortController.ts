@@ -60,3 +60,28 @@ export function watchResponseDisconnect(
     },
   };
 }
+
+/** Abortable delay helper shared across queue/gate backoff paths. */
+export function sleepWithAbort(
+  ms: number,
+  signal?: AbortSignal,
+  fallbackMessage = "Aborted",
+): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  const reason = () =>
+    signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException(fallbackMessage, "AbortError");
+  if (signal.aborted) return Promise.reject(reason());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(reason());
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}

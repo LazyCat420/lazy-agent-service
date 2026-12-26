@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ProviderError } from "../utils/errors.ts";
+import { sleepWithAbort } from "../utils/AbortController.ts";
 import type { EmbeddingContent } from "../types/provider.ts";
 
 export const EMBEDDING_PROVIDER = "jetson-embedding";
@@ -166,19 +167,7 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise(resolve => setTimeout(resolve, ms));
-  if (signal.aborted) return Promise.reject(abortError(signal));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(abortError(signal));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  return sleepWithAbort(ms, signal, "Embedding request aborted by caller");
 }
 
 /** Parse numeric delta-seconds or RFC 9110 HTTP-date Retry-After; null if invalid or > 10s. */

@@ -26,7 +26,7 @@ table is printed to stdout.
 |---|---|---|
 | `LAS_URL` | `http://10.0.0.16:5591` | LAS base URL |
 | `INTERNAL_EXECUTE_TOKEN` | — | auth token; falls back to `deploy-kit/.env.deploy`. Never printed. |
-| `JUDGE_URL` | `http://10.0.0.141:8000/v1/chat/completions` | vLLM GLM judge endpoint |
+| `JUDGE_URL` | `http://10.0.0.141:8001/v1/chat/completions` | vLLM GLM judge endpoint |
 | `JUDGE_MODEL` | `GLM-5.3-Flash-EXL3-TF` | judge model |
 
 Profiles (request shapes matched to `src/routes/RunRoutes.ts`, `src/types/run.ts`

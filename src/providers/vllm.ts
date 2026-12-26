@@ -19,6 +19,7 @@ import {
   processNonStreamingResponse,
   parseSSEStream,
   fetchOpenAICompat,
+  resolveOpenAIResponseFormat,
   rewriteNonLeadingSystemMessages,
   MEDIA_STRATEGIES,
   type OpenAICompletionResponse,
@@ -88,23 +89,6 @@ function buildVllmSamplingExtensions(
   return ext;
 }
 
-function resolveVllmResponseFormat(
-  options: ProviderOptions,
-): Record<string, unknown> | undefined {
-  const rf = options.responseFormat;
-  if (!rf) return undefined;
-  if (typeof rf === "object" && !Array.isArray(rf) && typeof rf.type === "string" && rf.type) {
-    return rf as Record<string, unknown>;
-  }
-  if (rf === "json_object") {
-    return { type: "json_object" };
-  }
-  if (rf === "json_schema" && options.responseSchema) {
-    return { type: "json_schema", json_schema: options.responseSchema };
-  }
-  return undefined;
-}
-
 function applyVllmToolsAndThinking(
   payload: Record<string, unknown>,
   options: ProviderOptions,
@@ -112,7 +96,10 @@ function applyVllmToolsAndThinking(
   if (payload.max_tokens !== undefined && Number(payload.max_tokens) < 1) {
     delete payload.max_tokens;
   }
-  const responseFormat = resolveVllmResponseFormat(options);
+  const responseFormat = resolveOpenAIResponseFormat(
+    options.responseFormat,
+    options.responseSchema,
+  );
   if (responseFormat) {
     payload.response_format = responseFormat;
   }

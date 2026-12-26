@@ -2,7 +2,7 @@
 
 ## Scope
 
-Implements problem-indexed Self-Improvement Memory (`SimStore`), per-`(agent_name, modelFamily)` opening tool stacks (`TradingToolStacks`), and `PromotionController`-gated `/vllm-shim` interlocks (`TradingToolProtocol` + `VllmShimService`) across local DeepSeek endpoints (`gold-spark` `10.0.0.141:8000`, `dell2` `10.0.0.37:8888`, `dell1` `10.0.0.131:8888`).
+Implements problem-indexed Self-Improvement Memory (`SimStore`), per-`(agent_name, modelFamily)` opening tool stacks (`TradingToolStacks`), and `PromotionController`-gated `/vllm-shim` interlocks (`TradingToolProtocol` + `VllmShimService`) across local DeepSeek endpoints (`gold-spark` / `goldspark` `10.0.0.141:8001`, `dell2` / `dellbox1` `10.0.0.37:8888`, `dell1` / `dellbox2` `10.0.0.131:8888`).
 
 (`CrossModelCrsiService` and `POST /harness2/crsi/selftest` were retired in favor of the linear trading harness in `linear-trading-desk-v1.md`.)
 

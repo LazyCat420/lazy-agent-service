@@ -9,16 +9,25 @@ import {
   POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels, extractPreferredMember,
   markPoolMemberDown, poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs,
   poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
-  releasePoolInFlight, selectPoolMember, type PoolMember, type PoolSelection,
+  releasePoolInFlight, selectPoolMember, waitForKvMetricsGate,
+  type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
 import {
   CANONICAL_UPSTREAM_ALIASES,
-  DELLBOX1_DEFAULT_URL,
-  DELLBOX2_DEFAULT_URL,
-  GOLD_SPARK_DEFAULT_URL,
+  UPSTREAM_DEFAULT_URLS,
   canonicalNameForUpstream,
+  isKvGatedMember,
   resolveUpstreamAlias,
+  resolveUpstreamUrl,
 } from "./VllmTopology.ts";
+import {
+  resolveKvGatePollMs,
+  resolveKvGateTimeoutMs,
+  resolveKvMaxQueueDepth,
+} from "./VllmKvMetricsGate.ts";
+import { QueueTimeoutError, UpstreamSemaphore } from "./UpstreamSemaphore.ts";
+
+export { QueueTimeoutError, UpstreamSemaphore };
 import { type Request, type Response } from "express";
 import logger from "../../logger.js";
 import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
@@ -49,12 +58,12 @@ import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
  * canonical aliases (`dellbox1`, `dellbox2`, `goldspark`) resolve onto these same keys.
  */
 const UPSTREAMS: Record<string, string> = {
-  "gold-spark": process.env.VLLM_SHIM_GOLD_SPARK_URL || GOLD_SPARK_DEFAULT_URL,
-  "gold-spark-vision": process.env.VLLM_SHIM_GOLD_SPARK_VISION_URL || "http://10.0.0.141:8899",
-  "jetson": process.env.VLLM_SHIM_JETSON_URL || "http://10.0.0.30:8000",
-  "jetson-2": process.env.VLLM_SHIM_JETSON_2_URL || "http://10.0.0.30:8001",
-  "dell1": process.env.VLLM_SHIM_DELL1_URL || DELLBOX2_DEFAULT_URL, // physical dellbox2 (pool member dell1)
-  "dell2": process.env.VLLM_SHIM_DELL2_URL || DELLBOX1_DEFAULT_URL, // physical dellbox1 (pool member dell2)
+  "gold-spark": resolveUpstreamUrl("gold-spark")!,
+  "gold-spark-vision": resolveUpstreamUrl("gold-spark-vision")!,
+  jetson: resolveUpstreamUrl("jetson")!,
+  "jetson-2": resolveUpstreamUrl("jetson-2")!,
+  dell1: resolveUpstreamUrl("dell1")!,
+  dell2: resolveUpstreamUrl("dell2")!,
 };
 
 /**
@@ -152,86 +161,6 @@ const QUEUE_TIMEOUT_MS =
   Number(process.env.VLLM_SHIM_QUEUE_TIMEOUT_MS) > 0
     ? Number(process.env.VLLM_SHIM_QUEUE_TIMEOUT_MS)
     : 120_000;
-
-/** Raised when a request waited past QUEUE_TIMEOUT_MS without getting a slot. */
-export class QueueTimeoutError extends Error {}
-
-/**
- * FIFO counting semaphore. Deliberately tiny and dependency-free — it sits on
- * the path every generation takes.
- *
- * Exported for unit tests.
- */
-export class UpstreamSemaphore {
-  private active = 0;
-  private readonly waiters: {
-    resolve: () => void;
-    reject: (e: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }[] = [];
-
-  constructor(public readonly limit: number) {}
-
-  get inFlight(): number {
-    return this.active;
-  }
-  get queued(): number {
-    return this.waiters.length;
-  }
-
-  /**
-   * Resolve to a release function, or reject with QueueTimeoutError.
-   *
-   * The returned releaser is IDEMPOTENT: the caller releases from a `finally`
-   * that can be reached twice on some error paths, and a double decrement
-   * would silently raise the effective cap — a limiter that loosens itself
-   * under load is worse than none.
-   */
-  async acquire(timeoutMs: number): Promise<() => void> {
-    const releaser = () => {
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        this.release();
-      };
-    };
-
-    if (this.active < this.limit) {
-      this.active += 1;
-      return releaser();
-    }
-
-    return new Promise<() => void>((resolve, reject) => {
-      const entry = {
-        resolve: () => resolve(releaser()),
-        reject,
-        timer: setTimeout(() => {
-          const i = this.waiters.indexOf(entry);
-          if (i >= 0) this.waiters.splice(i, 1);
-          reject(
-            new QueueTimeoutError(
-              `waited ${timeoutMs}ms for a slot (limit ${this.limit}, ${this.waiters.length} still queued)`,
-            ),
-          );
-        }, timeoutMs),
-      };
-      this.waiters.push(entry);
-    });
-  }
-
-  private release(): void {
-    const next = this.waiters.shift();
-    if (next) {
-      // Hand the slot straight over rather than decrementing and re-incrementing
-      // — an intermediate 0 would let an unrelated arrival jump the queue.
-      clearTimeout(next.timer);
-      next.resolve();
-      return;
-    }
-    this.active = Math.max(0, this.active - 1);
-  }
-}
 
 /** One OpenAI-shaped tool call rebuilt from a DeepSeek DSML block. */
 interface DsmlToolCall {
@@ -664,11 +593,8 @@ export class VllmShimService {
     const match = originalUrl.match(/^\/vllm-shim\/([a-z0-9-]+)(\/.*)?$/);
     if (!match) return null;
     const upstreamName = resolveUpstreamAlias(match[1]);
-    if (!Object.hasOwn(UPSTREAMS, upstreamName)) return null;
-    // Read the env per call so a test (or an env change plus restart) can
-    // repoint a KNOWN upstream; unknown names never become routable this way.
-    const envKey = `VLLM_SHIM_${upstreamName.toUpperCase().replace(/-/g, "_")}_URL`;
-    const upstreamUrl = process.env[envKey] || UPSTREAMS[upstreamName];
+    if (!Object.hasOwn(UPSTREAM_DEFAULT_URLS, upstreamName)) return null;
+    const upstreamUrl = resolveUpstreamUrl(upstreamName);
     if (!upstreamUrl) return null;
     return { upstreamUrl, originalPath: match[2] || "/", upstreamName };
   }
@@ -1076,6 +1002,23 @@ export class VllmShimService {
     res: Response,
   ): Promise<{ shed: boolean; release: (() => void) | null }> {
     if (!isGated) return { shed: false, release: null };
+    if (isKvGatedMember({ name: upstreamName }) && resolveKvMaxQueueDepth() > 0) {
+      const kvGate = await waitForKvMetricsGate(upstreamName, {
+        maxQueueDepth: resolveKvMaxQueueDepth(),
+        timeoutMs: resolveKvGateTimeoutMs(),
+        pollMs: resolveKvGatePollMs(),
+      });
+      if (!kvGate.allowed) {
+        this.queueStats.shed += 1;
+        res
+          .status(503)
+          .setHeader("Retry-After", "5")
+          .json({
+            error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${kvGate.queueDepth}, limit=${kvGate.maxQueueDepth}). Retry.`,
+          });
+        return { shed: true, release: null };
+      }
+    }
     const sem = this.semaphoreFor(upstreamName);
     if (!sem) return { shed: false, release: null };
 

@@ -1,6 +1,8 @@
+import { sleepWithAbort } from "../../utils/AbortController.ts";
 import {
-  DELLBOX1_DEFAULT_URL,
+  isKvGatedMember,
   resolveUpstreamAlias,
+  resolveUpstreamMember,
 } from "./VllmTopology.ts";
 import type { PoolMember } from "./VllmPool.ts";
 
@@ -12,8 +14,52 @@ export const DEFAULT_KV_MAX_QUEUE_DEPTH = 8;
 export const DEFAULT_KV_GATE_POLL_MS = 250;
 export const DEFAULT_KV_GATE_TIMEOUT_MS = 15_000;
 
-export function isKvGatedMember(member: PoolMember): boolean {
-  return member.name === "dell2" || member.ip === "10.0.0.37";
+export class KvGateTimeoutError extends Error {
+  readonly statusCode = 503;
+  readonly code = "KV_GATE_TIMEOUT";
+  constructor(
+    message: string,
+    public readonly status: KvMetricsGateStatus,
+  ) {
+    super(message);
+    this.name = "KvGateTimeoutError";
+  }
+}
+
+export { isKvGatedMember };
+
+export interface KvMetricsGateStatus {
+  allowed: boolean;
+  member: string;
+  url: string;
+  running: number;
+  waiting: number;
+  queueDepth: number;
+  maxQueueDepth: number;
+  scrapedAt: number;
+}
+
+export interface KvMetricsGaugeReader {
+  readGauges: (member: PoolMember) => Promise<{
+    at: number;
+    scrapedAt: number;
+    running: number;
+    waiting: number;
+    inFlightAtScrape?: number;
+  }>;
+  poolMembers: readonly PoolMember[];
+  localInFlight?: (memberName: string) => number;
+}
+
+export function resolveKvMaxQueueDepth(override?: number): number {
+  if (override !== undefined && Number.isFinite(override)) {
+    return Math.max(0, Math.floor(override));
+  }
+  const envVal = Number(process.env.VLLM_POOL_KV_MAX_QUEUE_DEPTH);
+  if (Number.isFinite(envVal) && envVal >= 0 && process.env.VLLM_POOL_KV_MAX_QUEUE_DEPTH?.trim()) {
+    return Math.floor(envVal);
+  }
+  return DEFAULT_KV_MAX_QUEUE_DEPTH;
 }
 
 export function resolveKvGateTimeoutMs(override?: number): number {
@@ -38,49 +84,10 @@ export function resolveKvGatePollMs(override?: number): number {
   return DEFAULT_KV_GATE_POLL_MS;
 }
 
-export interface KvMetricsGateStatus {
-  allowed: boolean;
-  member: string;
-  url: string;
-  running: number;
-  waiting: number;
-  queueDepth: number;
-  maxQueueDepth: number;
-  scrapedAt: number;
-}
-
-export interface KvMetricsGaugeReader {
-  readGauges: (member: PoolMember) => Promise<{
-    at: number;
-    scrapedAt: number;
-    running: number;
-    waiting: number;
-  }>;
-  poolMembers: readonly PoolMember[];
-}
-
-export function resolveKvMaxQueueDepth(override?: number): number {
-  if (override !== undefined && Number.isFinite(override)) {
-    return Math.max(0, Math.floor(override));
-  }
-  const envVal = Number(process.env.VLLM_POOL_KV_MAX_QUEUE_DEPTH);
-  if (Number.isFinite(envVal) && envVal >= 0 && process.env.VLLM_POOL_KV_MAX_QUEUE_DEPTH?.trim()) {
-    return Math.floor(envVal);
-  }
-  return DEFAULT_KV_MAX_QUEUE_DEPTH;
-}
-
 function defaultHeadMember(poolMembers: readonly PoolMember[]): PoolMember {
-  const existing = poolMembers.find((m) => m.name === "dell2" || m.ip === "10.0.0.37");
+  const existing = poolMembers.find((m) => isKvGatedMember(m));
   if (existing) return existing;
-  const url = process.env.VLLM_SHIM_DELL2_URL || DELLBOX1_DEFAULT_URL;
-  let ip = "10.0.0.37";
-  try {
-    ip = new URL(url).hostname || ip;
-  } catch {
-    // keep default ip
-  }
-  return { name: "dell2", url, ip };
+  return resolveUpstreamMember("dell2")!;
 }
 
 function resolveGateMember(
@@ -92,6 +99,8 @@ function resolveGateMember(
   const normalized = resolveUpstreamAlias(target);
   const matched = poolMembers.find((m) => m.name === normalized || m.url === target);
   if (matched) return matched;
+  const known = resolveUpstreamMember(normalized);
+  if (known) return known;
   if (/^https?:\/\//i.test(target)) {
     let ip = target;
     try {
@@ -101,12 +110,12 @@ function resolveGateMember(
     }
     return { name: normalized, url: target, ip };
   }
-  return defaultHeadMember(poolMembers);
+  throw new Error(`Unknown vLLM metrics gate target: "${target}"`);
 }
 
 /**
  * Evaluate the cached (1s TTL) `/metrics` queue depth (`running + waiting`)
- * against the KV-safe concurrency ceiling.
+ * plus any local requests admitted since the last scrape against the KV ceiling.
  */
 export async function evaluateKvMetricsGate(
   reader: KvMetricsGaugeReader,
@@ -115,7 +124,9 @@ export async function evaluateKvMetricsGate(
 ): Promise<KvMetricsGateStatus> {
   const member = resolveGateMember(target, reader.poolMembers);
   const sample = await reader.readGauges(member);
-  const queueDepth = sample.running + sample.waiting;
+  const localCurrent = reader.localInFlight?.(member.name) ?? 0;
+  const localDelta = Math.max(0, localCurrent - (sample.inFlightAtScrape ?? 0));
+  const queueDepth = sample.running + sample.waiting + localDelta;
   const limit = resolveKvMaxQueueDepth(maxQueueDepth);
   return {
     allowed: limit <= 0 || queueDepth < limit,
@@ -127,32 +138,6 @@ export async function evaluateKvMetricsGate(
     maxQueueDepth: limit,
     scrapedAt: sample.scrapedAt,
   };
-}
-
-function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
-  if (signal.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error
-        ? signal.reason
-        : new DOMException("Aborted while waiting for KV metrics gate", "AbortError"),
-    );
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(
-        signal.reason instanceof Error
-          ? signal.reason
-          : new DOMException("Aborted while waiting for KV metrics gate", "AbortError"),
-      );
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 /**
@@ -176,8 +161,36 @@ export async function waitKvMetricsGate(
   let status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth);
   while (!status.allowed && Date.now() < deadline) {
     const remaining = deadline - Date.now();
-    await sleepWithAbort(Math.min(pollMs, Math.max(1, remaining)), opts?.signal);
+    await sleepWithAbort(
+      Math.min(pollMs, Math.max(1, remaining)),
+      opts?.signal,
+      "Aborted while waiting for KV metrics gate",
+    );
     status = await evaluateKvMetricsGate(reader, target, opts?.maxQueueDepth);
+  }
+  return status;
+}
+
+/**
+ * Wait for the KV metrics gate and throw `KvGateTimeoutError` if the target
+ * remains saturated past `timeoutMs`.
+ */
+export async function enforceKvMetricsGateWithReader(
+  reader: KvMetricsGaugeReader,
+  target?: PoolMember | string,
+  opts?: {
+    maxQueueDepth?: number;
+    timeoutMs?: number;
+    pollMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<KvMetricsGateStatus> {
+  const status = await waitKvMetricsGate(reader, target, opts);
+  if (!status.allowed) {
+    throw new KvGateTimeoutError(
+      `KV metrics gate saturated on ${status.member} (${status.url}): queueDepth=${status.queueDepth} >= maxQueueDepth=${status.maxQueueDepth}`,
+      status,
+    );
   }
   return status;
 }

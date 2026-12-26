@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { GOLD_SPARK_DEFAULT_URL, JETSON_DEFAULT_URL } from "./vllm/VllmTopology.ts";
 
 export interface CompletionJob {
   id: string;
@@ -180,7 +181,7 @@ export class ObsidianCompletionJobs {
   }
   submit(scope: string, id: string, target: string, payload: Record<string, unknown>): CompletionJob {
     // A desktop cannot use this endpoint as an arbitrary network proxy.
-    const allowed = ["http://10.0.0.30:8000/v1", "http://10.0.0.141:8000/v1"];
+    const allowed = [`${JETSON_DEFAULT_URL}/v1`, `${GOLD_SPARK_DEFAULT_URL}/v1`];
     target = target.replace(/\/+$/, "");
     if (!allowed.includes(target)) throw new Error("Model endpoint is not allowed for durable Vault Notes");
     if (!Array.isArray(payload.messages) || typeof payload.model !== "string" || JSON.stringify(payload).length > 2_000_000) throw new Error("Invalid model request");

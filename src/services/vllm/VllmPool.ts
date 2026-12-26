@@ -1,20 +1,10 @@
 import { createHash } from "node:crypto";
 import logger from "../../logger.js";
+import { resolveUpstreamAlias, resolveUpstreamUrl } from "./VllmTopology.ts";
 import {
-  DELLBOX1_DEFAULT_URL,
-  DELLBOX2_DEFAULT_URL,
-  GOLD_SPARK_DEFAULT_URL,
-  resolveUpstreamAlias,
-} from "./VllmTopology.ts";
-import {
-  DEFAULT_KV_MAX_QUEUE_DEPTH,
-  evaluateKvMetricsGate,
-  isKvGatedMember,
-  resolveKvGatePollMs,
-  resolveKvGateTimeoutMs,
-  resolveKvMaxQueueDepth,
-  waitKvMetricsGate,
-  type KvMetricsGateStatus,
+  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, enforceKvMetricsGateWithReader,
+  evaluateKvMetricsGate, isKvGatedMember, resolveKvGatePollMs, resolveKvGateTimeoutMs,
+  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvMetricsGateStatus,
 } from "./VllmKvMetricsGate.ts";
 
 /**
@@ -36,11 +26,7 @@ export interface PoolMember {
 /** Pool used when `VLLM_SHIM_POOL_MEMBERS` is unset or empty. */
 const DEFAULT_POOL_MEMBERS = "dell2";
 
-const MEMBER_URL_DEFAULTS: Record<string, (env: NodeJS.ProcessEnv) => string> = {
-  "gold-spark": (env) => env.VLLM_SHIM_GOLD_SPARK_URL || GOLD_SPARK_DEFAULT_URL,
-  dell2: (env) => env.VLLM_SHIM_DELL2_URL || DELLBOX1_DEFAULT_URL, // physical dellbox1
-  dell1: (env) => env.VLLM_SHIM_DELL1_URL || DELLBOX2_DEFAULT_URL, // physical dellbox2
-};
+const POOL_MEMBER_ALLOWLIST = new Set(["gold-spark", "dell2", "dell1"]);
 
 /**
  * Build the pool from a `VLLM_SHIM_POOL_MEMBERS` spec. Pure (env injectable) so
@@ -58,7 +44,7 @@ export function buildPoolMembers(
   for (const rawName of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
     const name = resolveUpstreamAlias(rawName);
     if (seen.has(name)) continue;
-    const url = MEMBER_URL_DEFAULTS[name]?.(env);
+    const url = POOL_MEMBER_ALLOWLIST.has(name) ? resolveUpstreamUrl(name, env) : null;
     if (!url) {
       logger.warn(`[VllmPool] unknown pool member "${name}" in VLLM_SHIM_POOL_MEMBERS; skipping`);
       continue;
@@ -111,6 +97,7 @@ interface GaugeSample {
   scrapedAt: number;
   running: number;
   waiting: number;
+  inFlightAtScrape: number;
 }
 
 interface HealthSample {
@@ -180,16 +167,7 @@ export function poolAffinityKeys(): string[] {
   return [...affinity.keys()];
 }
 
-/**
- * Sum a Prometheus gauge family out of a `/metrics` body.
- *
- * Accepts TensorFold (`tensorfold:requests_running` / `..._waiting`, the names
- * the live engine exports, plus the legacy `tensorfold:num_requests_*` alias),
- * vLLM (`vllm:num_requests_running` / `..._waiting`), and SGLang
- * (`sglang:num_running_reqs` / `sglang:num_queue_reqs`). All
- * label sets of the first matching family are summed, so a per-model split
- * still reports the box's true load. Exported for unit tests.
- */
+/** Sum Prometheus running/waiting gauges across TensorFold, vLLM, SGLang, or bare names. */
 export function parsePoolGauges(text: string): { running: number; waiting: number } {
   const family = (names: string[]): number | null => {
     for (const name of names) {
@@ -321,7 +299,12 @@ export async function readGauges(member: PoolMember): Promise<GaugeSample> {
       if (response.ok) {
         const parsed = parsePoolGauges(await response.text());
         const now = Date.now();
-        const sample: GaugeSample = { at: now, scrapedAt: now, ...parsed };
+        const sample: GaugeSample = {
+          at: now,
+          scrapedAt: now,
+          ...parsed,
+          inFlightAtScrape: inFlight.get(member.name) || 0,
+        };
         gaugeCache.set(member.name, sample);
         return sample;
       }
@@ -333,8 +316,14 @@ export async function readGauges(member: PoolMember): Promise<GaugeSample> {
     const keepPrior =
       cached && cached.scrapedAt > 0 && now - cached.scrapedAt < GAUGE_STALE_MAX_MS;
     const fallback: GaugeSample = keepPrior
-      ? { at: now, scrapedAt: cached.scrapedAt, running: cached.running, waiting: cached.waiting }
-      : { at: now, scrapedAt: 0, running: 0, waiting: 0 };
+      ? {
+          at: now,
+          scrapedAt: cached.scrapedAt,
+          running: cached.running,
+          waiting: cached.waiting,
+          inFlightAtScrape: cached.inFlightAtScrape,
+        }
+      : { at: now, scrapedAt: 0, running: 0, waiting: 0, inFlightAtScrape: 0 };
     gaugeCache.set(member.name, fallback);
     return fallback;
   })().finally(() => gaugePending.delete(member.name));
@@ -459,11 +448,7 @@ function pruneAffinity(): void {
   }
 }
 
-/**
- * Record (or refresh) a session's box. Delete-then-set is what makes the map
- * LRU: `Map.set` on an existing key keeps its original insertion position, so
- * without the delete a hot session would be evicted like a cold one.
- */
+/** Record or refresh a session's box in LRU order (delete-then-set). */
 function rememberAffinity(key: string, member: string): void {
   affinity.delete(key);
   affinity.set(key, { member, at: Date.now() });
@@ -543,12 +528,13 @@ async function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise
 
 type MemberHealth = Awaited<ReturnType<typeof probeHealth>>;
 
-function buildFallbackPoolSelection(params: {
+async function buildFallbackPoolSelection(params: {
   loads: Record<string, number>;
   sessionKey: string | null;
   preferred: string | null;
   modelsByMember: Record<string, string>;
-}): PoolSelection {
+  signal?: AbortSignal;
+}): Promise<PoolSelection> {
   const fallback = POOL_MEMBERS.reduce((a, b) =>
     (lastFailureAt.get(a.name) ?? 0) <= (lastFailureAt.get(b.name) ?? 0) ? a : b,
   );
@@ -556,6 +542,13 @@ function buildFallbackPoolSelection(params: {
     `[VllmPool] every member is out of rotation; trying the least recently ` +
       `failed one (${fallback.name} / ${fallback.ip}) instead of shedding the request`,
   );
+  if (isKvGatedMember(fallback) && resolveKvMaxQueueDepth() > 0) {
+    await enforceKvMetricsGate(fallback, {
+      timeoutMs: resolveKvGateTimeoutMs(),
+      pollMs: resolveKvGatePollMs(),
+      signal: params.signal,
+    });
+  }
   acquirePoolInFlight(fallback.name);
   return {
     member: fallback,
@@ -640,7 +633,13 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
   const preferred = extractPreferredMember(req);
   const live = POOL_MEMBERS.filter((m) => healthByName.get(m.name)?.up);
   if (live.length === 0) {
-    return buildFallbackPoolSelection({ loads, sessionKey, preferred, modelsByMember });
+    return buildFallbackPoolSelection({
+      loads,
+      sessionKey,
+      preferred,
+      modelsByMember,
+      signal: req.signal,
+    });
   }
 
   const targetModel = resolveTargetPoolModel({ live, healthByName, loads, req, sessionKey, preferred });
@@ -652,15 +651,8 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
 
   const { chosen, sameBoxFallback } = choosePoolCandidate(candidates, loads, sessionKey, preferred);
   const kvLimit = resolveKvMaxQueueDepth();
-  const chosenIdx = POOL_MEMBERS.indexOf(chosen);
-  const chosenGauge = chosenIdx >= 0 ? gauges[chosenIdx] : undefined;
-  if (
-    kvLimit > 0 &&
-    isKvGatedMember(chosen) &&
-    chosenGauge &&
-    chosenGauge.running + chosenGauge.waiting >= kvLimit
-  ) {
-    await waitForKvMetricsGate(chosen, {
+  if (kvLimit > 0 && isKvGatedMember(chosen)) {
+    await enforceKvMetricsGate(chosen, {
       maxQueueDepth: kvLimit,
       timeoutMs: resolveKvGateTimeoutMs(),
       pollMs: resolveKvGatePollMs(),
@@ -717,20 +709,26 @@ export function poolStats(): PoolStats {
   };
 }
 
-export { DEFAULT_KV_MAX_QUEUE_DEPTH, type KvMetricsGateStatus };
+export { DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, type KvMetricsGateStatus };
 
-/** Cached (1s TTL) `/metrics` queue-depth check (`running + waiting`) for KV-safe concurrency. */
-export async function checkKvMetricsGate(
-  target?: PoolMember | string,
-  maxQueueDepth?: number,
-): Promise<KvMetricsGateStatus> {
-  return evaluateKvMetricsGate({ readGauges, poolMembers: POOL_MEMBERS }, target, maxQueueDepth);
-}
+const kvGateReader = {
+  readGauges,
+  poolMembers: POOL_MEMBERS,
+  localInFlight: (name: string) => inFlight.get(resolveUpstreamAlias(name)) || 0,
+};
+
+/** Cached (1s TTL) `/metrics` queue-depth check (`running + waiting` + local burst delta). */
+export const checkKvMetricsGate = (target?: PoolMember | string, maxQueueDepth?: number) =>
+  evaluateKvMetricsGate(kvGateReader, target, maxQueueDepth);
 
 /** Wait until the cached `/metrics` queue depth drops below `maxQueueDepth`. */
-export async function waitForKvMetricsGate(
+export const waitForKvMetricsGate = (
   target?: PoolMember | string,
   opts?: { maxQueueDepth?: number; timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
-): Promise<KvMetricsGateStatus> {
-  return waitKvMetricsGate({ readGauges, poolMembers: POOL_MEMBERS }, target, opts);
-}
+) => waitKvMetricsGate(kvGateReader, target, opts);
+
+/** Wait for the KV metrics gate and throw `KvGateTimeoutError` if still saturated. */
+export const enforceKvMetricsGate = (
+  target?: PoolMember | string,
+  opts?: { maxQueueDepth?: number; timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
+) => enforceKvMetricsGateWithReader(kvGateReader, target, opts);
