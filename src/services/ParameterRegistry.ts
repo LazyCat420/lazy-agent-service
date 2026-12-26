@@ -306,7 +306,7 @@ const PARAMETER_DESCRIPTORS: ParameterDescriptor[] = [
     defaultValue: "",
     agentDefault: "",
     group: "advanced",
-    providers: [PROVIDERS.OPENAI, PROVIDERS.GOOGLE, PROVIDERS.ANTHROPIC],
+    providers: [PROVIDERS.OPENAI, PROVIDERS.GOOGLE, PROVIDERS.ANTHROPIC, ...ALL_LOCAL_PROVIDERS],
     hideWhenReasoning: true,
   },
   {

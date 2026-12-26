@@ -1,23 +1,23 @@
 import { createHash } from "node:crypto";
 import logger from "../../logger.js";
+import {
+  DELLBOX1_DEFAULT_URL,
+  DELLBOX2_DEFAULT_URL,
+  GOLD_SPARK_DEFAULT_URL,
+  resolveUpstreamAlias,
+} from "./VllmTopology.ts";
+import {
+  DEFAULT_KV_MAX_QUEUE_DEPTH,
+  evaluateKvMetricsGate,
+  waitKvMetricsGate,
+  type KvMetricsGateStatus,
+} from "./VllmKvMetricsGate.ts";
 
 /**
- * The shared local vLLM request pool behind `/vllm-shim/qwen` (legacy route name;
- * kept as-is because callers' PROVIDER_VLLM_*_URL entries point at it).
- *
- * Members come from `VLLM_SHIM_POOL_MEMBERS` (comma-separated upstream names,
- * trimmed, empty entries dropped). The default is `dell2` (`10.0.0.37:8888`,
- * physical `dellbox1`, the sole API head node of the 4× DGX Spark TP=4
- * DeepSeek-1214 cluster across `dellbox1`, `dellbox2`, `msi-spark`, and
- * `gold-spark`). Set `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` only if
- * `gold-spark` (`10.0.0.141`) or `dell1` (`10.0.0.131`) runs standalone again.
- *
- * Load is `requests_running + requests_waiting` from each engine's `/metrics`
- * (`num_requests_running` / `num_requests_waiting` on vLLM and legacy
- * TensorFold), plus this shim's in-flight count for that member. Only live
- * members serving the same discovered `/v1/models` model ID are pooled together
- * unless an explicit `x-pool-prefer-member` / `preferredMember` pin targets a
- * specific box for paired A/A calls.
+ * Shared local vLLM request pool behind `/vllm-shim/qwen` (legacy route name).
+ * Members come from `VLLM_SHIM_POOL_MEMBERS` (default `dell2`, physical
+ * `dellbox1` at `10.0.0.37:8888`). Load is `running + waiting` from `/metrics`
+ * plus this shim's in-flight count.
  */
 
 export interface PoolMember {
@@ -33,9 +33,9 @@ export interface PoolMember {
 const DEFAULT_POOL_MEMBERS = "dell2";
 
 const MEMBER_URL_DEFAULTS: Record<string, (env: NodeJS.ProcessEnv) => string> = {
-  "gold-spark": (env) => env.VLLM_SHIM_GOLD_SPARK_URL || "http://10.0.0.141:8000",
-  dell2: (env) => env.VLLM_SHIM_DELL2_URL || "http://10.0.0.37:8888", // physical dellbox1
-  dell1: (env) => env.VLLM_SHIM_DELL1_URL || "http://10.0.0.131:8888", // physical dellbox2
+  "gold-spark": (env) => env.VLLM_SHIM_GOLD_SPARK_URL || GOLD_SPARK_DEFAULT_URL,
+  dell2: (env) => env.VLLM_SHIM_DELL2_URL || DELLBOX1_DEFAULT_URL, // physical dellbox1
+  dell1: (env) => env.VLLM_SHIM_DELL1_URL || DELLBOX2_DEFAULT_URL, // physical dellbox2
 };
 
 /**
@@ -51,7 +51,8 @@ export function buildPoolMembers(
   const raw = spec === undefined || spec.trim() === "" ? DEFAULT_POOL_MEMBERS : spec;
   const members: PoolMember[] = [];
   const seen = new Set<string>();
-  for (const name of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
+  for (const rawName of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
+    const name = resolveUpstreamAlias(rawName);
     if (seen.has(name)) continue;
     const url = MEMBER_URL_DEFAULTS[name]?.(env);
     if (!url) {
@@ -77,42 +78,19 @@ export function buildPoolMembers(
 }
 
 /**
- * The pool. Route names are legacy and swapped (see UPSTREAMS in
- * VllmShimService): `dell2` reaches physical dellbox1@10.0.0.37 and `dell1`
- * reaches physical dellbox2@10.0.0.131. The `ip` field is the physical truth
- * and is what callers see in `x-pool-box`.
+ * Default pool members (`dell2` -> dellbox1@10.0.0.37, `dell1` -> dellbox2@10.0.0.131).
  */
 export const POOL_MEMBERS: readonly PoolMember[] = buildPoolMembers(
   process.env.VLLM_SHIM_POOL_MEMBERS,
 );
 
-/** Members currently held out of rotation after a failed connect (ms). */
 const MEMBER_DOWN_COOLDOWN_MS = 30_000;
-
-/**
- * Consecutive `/v1/models` failures before a member leaves rotation. One ~4 s
- * timeout (configurable via `VLLM_SHIM_POOL_PROBE_TIMEOUT_MS`) is not evidence of a dead box: with a single strike, a simultaneous
- * blip on both Dells would otherwise produce a 503 storm while both engines
- * are serving. Two strikes are.
- */
 const PROBE_STRIKE_LIMIT = 2;
-
-/** Engine gauge cache lifetime — short on purpose (see module note). */
 const GAUGE_TTL_MS = 1_000;
-
-/** Max age before a carried-forward gauge reading from a failing `/metrics` scrape expires back to 0. */
 const GAUGE_STALE_MAX_MS = 10_000;
-
-/** `/v1/models` liveness/model-id cache lifetime. */
 const MODEL_TTL_MS = 10_000;
-
-/** Short re-probe delay after a strike-1 transient `/v1/models` blip. */
 const MODEL_RETRY_TTL_MS = 2_000;
-
-/** How long a session's affinity survives without another request. */
 const AFFINITY_TTL_MS = 600_000;
-
-/** Cap on the affinity map so a stream of unique callers cannot leak it. */
 const AFFINITY_MAX_ENTRIES = 2_048;
 
 /** Model ids the shim never treats as generation models (mirrors NON_LLM_MODELS). */
@@ -233,6 +211,7 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
         "tensorfold:num_requests_running",
         "vllm:num_requests_running",
         "sglang:num_running_reqs",
+        "num_requests_running",
       ]) ?? 0,
     waiting:
       family([
@@ -240,6 +219,7 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
         "tensorfold:num_requests_waiting",
         "vllm:num_requests_waiting",
         "sglang:num_queue_reqs",
+        "num_requests_waiting",
       ]) ?? 0,
   };
 }
@@ -433,11 +413,11 @@ export interface PoolRequestShape {
 
 export function extractPreferredMember(req: PoolRequestShape): string | null {
   if (typeof req.preferredMember === "string" && req.preferredMember.trim()) {
-    return req.preferredMember.trim();
+    return resolveUpstreamAlias(req.preferredMember);
   }
   const raw = req.headers?.["x-pool-prefer-member"];
   const val = Array.isArray(raw) ? raw[0] : raw;
-  return typeof val === "string" && val.trim() ? val.trim() : null;
+  return typeof val === "string" && val.trim() ? resolveUpstreamAlias(val) : null;
 }
 
 export function poolSessionKey(req: PoolRequestShape): string | null {
@@ -724,4 +704,22 @@ export function poolStats(): PoolStats {
     }),
     served: Object.fromEntries(POOL_MEMBERS.map((m) => [m.name, served.get(m.name) || 0])),
   };
+}
+
+export { DEFAULT_KV_MAX_QUEUE_DEPTH, type KvMetricsGateStatus };
+
+/** Cached (1s TTL) `/metrics` queue-depth check (`running + waiting`) for KV-safe concurrency. */
+export async function checkKvMetricsGate(
+  target?: PoolMember | string,
+  maxQueueDepth?: number,
+): Promise<KvMetricsGateStatus> {
+  return evaluateKvMetricsGate({ readGauges, poolMembers: POOL_MEMBERS }, target, maxQueueDepth);
+}
+
+/** Wait until the cached `/metrics` queue depth drops below `maxQueueDepth`. */
+export async function waitForKvMetricsGate(
+  target?: PoolMember | string,
+  opts?: { maxQueueDepth?: number; timeoutMs?: number; pollMs?: number; signal?: AbortSignal },
+): Promise<KvMetricsGateStatus> {
+  return waitKvMetricsGate({ readGauges, poolMembers: POOL_MEMBERS }, target, opts);
 }

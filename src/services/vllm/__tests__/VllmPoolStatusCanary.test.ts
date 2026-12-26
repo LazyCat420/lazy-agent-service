@@ -9,7 +9,7 @@ vi.hoisted(() => {
 import { VllmShimService, type PoolAndUpstreamStatusResponse } from "../VllmShimService.js";
 import { markPoolMemberDown, resetPoolState } from "../VllmPool.js";
 
-const GOLD_SPARK = "http://10.0.0.141:8000";
+const GOLD_SPARK = "http://10.0.0.141:8001";
 const JETSON = "http://10.0.0.30:8000";
 const JETSON_2 = "http://10.0.0.30:8001";
 const D131 = "http://10.0.0.131:8888"; // dell1

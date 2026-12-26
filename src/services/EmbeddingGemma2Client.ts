@@ -21,10 +21,73 @@ const RATE_LIMIT_MAX_RETRIES = 2;
 export function embeddingSpace(dimensions = 768) {
   return `google/embeddinggemma-2@${EMBEDDING_REVISION}:${dimensions}:retrieval:utf8-${CHUNK_BYTES}-mean-l2-v1`;
 }
+export type EmbeddingPriority = "high" | "low";
+
+interface QueuedEmbedJob {
+  run: () => Promise<void>;
+  reject: (error: unknown) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
 const baseUrl = () => (process.env.HARNESS_EMBEDDING_URL || "http://10.0.0.30:8001/v1").replace(/\/$/, "");
-let queue: Promise<unknown> = Promise.resolve();
+const highPriorityQueue: QueuedEmbedJob[] = [];
+const lowPriorityQueue: QueuedEmbedJob[] = [];
+let queueActive = false;
 let identityCheckedAt = 0;
 const chunkCache = new Map<string, { vector: number[]; at: number }>();
+
+function drainEmbedQueue(): void {
+  if (queueActive) return;
+  const next = highPriorityQueue.shift() ?? lowPriorityQueue.shift();
+  if (!next) return;
+  queueActive = true;
+  if (next.signal && next.onAbort) {
+    next.signal.removeEventListener("abort", next.onAbort);
+  }
+  next.run().finally(() => {
+    queueActive = false;
+    drainEmbedQueue();
+  });
+}
+
+function enqueueEmbedJob<T>(
+  priority: EmbeddingPriority,
+  signal: AbortSignal | undefined,
+  task: () => Promise<T>,
+): Promise<T> {
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const lane = priority === "low" ? lowPriorityQueue : highPriorityQueue;
+    const job: QueuedEmbedJob = {
+      signal,
+      reject,
+      run: async () => {
+        try {
+          throwIfAborted(signal);
+          const resultPromise = task();
+          const result = signal ? await raceAbort(resultPromise, signal) : await resultPromise;
+          resolve(result);
+        } catch (error) {
+          reject(error);
+        }
+      },
+    };
+    if (signal) {
+      const onAbort = () => {
+        const idx = lane.indexOf(job);
+        if (idx >= 0) {
+          lane.splice(idx, 1);
+          reject(abortError(signal));
+        }
+      };
+      job.onAbort = onAbort;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    lane.push(job);
+    drainEmbedQueue();
+  });
+}
 
 /** Clear the bounded in-memory chunk LRU cache (used by tests). */
 export function clearEmbeddingCache(): void {
@@ -262,12 +325,17 @@ async function request(inputs: string[], task: string | undefined, dimensions: n
 }
 
 export const EmbeddingGemma2Client = {
-  async embedMany(texts: string[], task = "document", dimensions = 768, signal?: AbortSignal): Promise<number[][]> {
+  async embedMany(
+    texts: string[],
+    task = "document",
+    dimensions = 768,
+    signal?: AbortSignal,
+    priority: EmbeddingPriority = "high",
+  ): Promise<number[][]> {
     const inputType = taskName(task);
     if (!Number.isInteger(dimensions) || dimensions < 128 || dimensions > 768) throw new ProviderError(EMBEDDING_PROVIDER, "Dimensions must be 128–768", 400);
     if (!texts.length || texts.some(text => typeof text !== "string" || !text.trim())) throw new ProviderError(EMBEDDING_PROVIDER, "Embedding requires non-empty text", 400);
-    throwIfAborted(signal);
-    const job = queue.then(async () => {
+    return enqueueEmbedJob(priority, signal, async () => {
       throwIfAborted(signal);
       const sums = texts.map(() => Array<number>(dimensions).fill(0));
       const pending = new Map<string, { input: string; key: string; owners: number[] }>();
@@ -300,12 +368,16 @@ export const EmbeddingGemma2Client = {
       throwIfAborted(signal);
       return sums.map(normalizeVector);
     });
-    queue = job.catch(() => undefined);
-    return signal ? raceAbort(job, signal) : job;
   },
-  async generate(content: EmbeddingContent, task?: string, dimensions = 768, signal?: AbortSignal) {
+  async generate(
+    content: EmbeddingContent,
+    task?: string,
+    dimensions = 768,
+    signal?: AbortSignal,
+    priority: EmbeddingPriority = "high",
+  ) {
     if (typeof content !== "string") throw new ProviderError(EMBEDDING_PROVIDER, "This embedding endpoint returns one text vector; use individual requests for multiple documents", 400);
-    const [embedding] = await this.embedMany([content], task, dimensions, signal);
+    const [embedding] = await this.embedMany([content], task, dimensions, signal, priority);
     return { embedding, dimensions };
   },
 };

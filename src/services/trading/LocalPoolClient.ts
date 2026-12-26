@@ -49,6 +49,8 @@ export interface PoolModelCallParams {
   temperature: number;
   seed?: number;
   maxTokens?: number;
+  responseFormat?: string | { type: string; json_schema?: Record<string, unknown>; [key: string]: unknown };
+  responseSchema?: Record<string, unknown>;
   signal?: AbortSignal;
   deadlineAtMs?: number;
   onFailover?: (nextMember: PoolMember, nextModelId: string) => void;
@@ -246,6 +248,15 @@ function buildCompletionPayload(
   };
   if (typeof params.seed === "number") {
     payload.seed = params.seed;
+  }
+  if (params.responseFormat) {
+    if (typeof params.responseFormat === "object" && typeof params.responseFormat.type === "string" && params.responseFormat.type) {
+      payload.response_format = params.responseFormat;
+    } else if (params.responseFormat === "json_object") {
+      payload.response_format = { type: "json_object" };
+    } else if (params.responseFormat === "json_schema" && params.responseSchema) {
+      payload.response_format = { type: "json_schema", json_schema: params.responseSchema };
+    }
   }
   if (request.tools.length > 0 && request.toolChoice !== "none") {
     payload.tools = request.tools.map((t) => ({

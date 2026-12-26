@@ -71,7 +71,7 @@ it("re-embeds legacy and old-space harness docs, and leaves current ones alone",
   ]);
   const result = await reembedCorpus(corpus("harness.memories"), () => memories as any);
   expect(result).toMatchObject({ updated: 2, skippedEmpty: 0, changedDuringPass: 0, refused: 0 });
-  expect(fixture.embed).toHaveBeenCalledWith(["old model", "Deploy: use the kit"], "document"); // newest _id first
+  expect(fixture.embed).toHaveBeenCalledWith(["old model", "Deploy: use the kit"], "document", 768, undefined, "low"); // newest _id first
   expect(memories.docs[0].semanticEmbedding).toMatchObject({ space: embeddingSpace(), sourceHash: expect.any(String) });
   expect(memories.docs[0].embedding).toEqual([0.1]); // the legacy vector stays for rollback
   expect(memories.docs[2].semanticEmbedding.vector).toEqual(unit(768, 0));
@@ -125,7 +125,7 @@ it("builds a conversation's text from its title, summary and linked memories", a
   const conversations = fake([{ _id: 1, id: "c1", agent: "CODING", title: "Fix deploy", compactionSummary: "Kit failed", summaryEmbedding: [0.2] }]);
   const memories = fake([{ _id: 9, conversationId: "c1", agent: "CODING", title: "Cause", content: "stale env", createdAt: "2026-10-06" }]);
   await reembedCorpus(corpus("harness.agent_conversations"), name => (name === "memories" ? memories : conversations) as any);
-  expect(fixture.embed).toHaveBeenCalledWith(["Fix deploy\nKit failed\nCause: stale env"], "document");
+  expect(fixture.embed).toHaveBeenCalledWith(["Fix deploy\nKit failed\nCause: stale env"], "document", 768, undefined, "low");
   expect(conversations.docs[0].summarySemanticEmbedding.space).toBe(embeddingSpace());
 });
 
