@@ -514,6 +514,28 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     ];
     expect(filterSpecificTopics([...rejected, ...valid])).toEqual(valid);
   });
+
+  it("rejects bracketed/quality-suffixed song & clip markers and punctuated matchups", () => {
+    const rejected = [
+      "hello (music video)",
+      "adele hello (audio)",
+      "prince music video hd",
+      "rust-vs-go",
+      "rust vs.go",
+      "seinfeld pilot clip hd",
+      "seinfeld best clips",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "music video editing",
+      "70s music videos",
+      "90s music videos",
+      "vs code extensions",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
 });
 
 describe("extractVideoTopics canonicalization helpers", () => {
