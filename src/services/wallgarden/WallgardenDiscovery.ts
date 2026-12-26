@@ -103,6 +103,7 @@ export async function discoverModels(): Promise<VllmBoxInfo[]> {
       isOnline: Boolean(probe.model),
       transientFailure: probe.transientFailure,
       now: settledAt,
+      checkAt: now,
       graceMs: TRANSIENT_OFFLINE_GRACE_MS,
     });
     if (target.id === JETSON_PROVIDER) {

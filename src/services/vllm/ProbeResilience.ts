@@ -36,6 +36,7 @@ export function applyTransientProbeGrace<T>(
     transientFailure: boolean;
     force?: boolean;
     now: number;
+    checkAt?: number;
     graceMs?: number;
   },
 ): { value: T; freshlyOnline: boolean; graceRemainingMs: number } {
@@ -46,8 +47,10 @@ export function applyTransientProbeGrace<T>(
   }
   if (!opts.force && opts.transientFailure) {
     const recent = store.get(key);
-    const remaining = recent ? graceMs - (opts.now - recent.ts) : 0;
-    if (recent && remaining > 0) {
+    const evaluatedAt = opts.checkAt ?? opts.now;
+    const withinGrace = Boolean(recent && evaluatedAt - recent.ts < graceMs);
+    if (recent && withinGrace) {
+      const remaining = Math.max(0, graceMs - (opts.now - recent.ts));
       return { value: recent.value, freshlyOnline: false, graceRemainingMs: remaining };
     }
   }

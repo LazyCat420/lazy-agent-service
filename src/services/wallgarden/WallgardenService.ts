@@ -434,7 +434,7 @@ const TOPIC_ACADEMIC_ALLOWLIST = new Set(
 const TOPIC_SINGLE_CLIP_RE =
   /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream)\s+clips)(?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$)|[([]\s*clip(?:\s+(?:hd|4k|hq))?\s*[)\]](?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-/]+[\s\-/]+vs(?:\.[\s\-/]*|[\s\-/]+)[^\s\-/]+)/i;
 
-const TOPIC_RAW_HANDLE_RE = /(?:^|\s)@[\p{L}\p{N}._-]+/u;
+const TOPIC_RAW_HANDLE_RE = /(?:^|[\s([{"'“‘])@[\p{L}\p{N}._-]+/u;
 
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");

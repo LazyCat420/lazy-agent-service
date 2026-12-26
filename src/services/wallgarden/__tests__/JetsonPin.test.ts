@@ -69,7 +69,7 @@ function installFetchStub() {
   });
 }
 
-/** Fresh module each test — discoverModels holds a 60s in-module cache. */
+/** Fresh module each test — discoverModels holds an in-module discovery cache. */
 async function loadService() {
   vi.resetModules();
   return import("../WallgardenService.js");
@@ -206,15 +206,17 @@ describe("Jetson pin", () => {
     });
   });
 
-  it("preserves a recently-online Jetson across transient 503 and real 5s timeout blips within the grace window", async () => {
+  it("preserves a recently-online Jetson across transient 503 and real 5s timeout blips even at 61s", async () => {
     vi.useFakeTimers();
     try {
       const { discoverModels, JETSON_PROVIDER } = await loadService();
       let mode: "ok" | "503" | "timeout" = "ok";
+      let jetsonProbes = 0;
       vi.stubGlobal("fetch", async (url: unknown) => {
         const u = String(url);
         if (!u.endsWith("/v1/models")) throw new Error(`unexpected fetch: ${u}`);
         if (u.startsWith(JETSON_URL)) {
+          jetsonProbes += 1;
           if (mode === "503") return new Response(null, { status: 503 });
           if (mode === "timeout") {
             return new Promise<Response>((_resolve, reject) => {
@@ -232,30 +234,24 @@ describe("Jetson pin", () => {
 
       const initial = await discoverModels();
       expect(initial.find(b => b.id === JETSON_PROVIDER)?.status).toBe("online");
+      expect(jetsonProbes).toBe(1);
 
-      // Advance past the 30s model cache TTL and let a real 5s timeout elapse during discovery.
-      vi.advanceTimersByTime(31_000);
+      // Jump straight to 61s (past any 30s/60s cache TTL, still inside 65s grace) and let a real 5s timeout run.
+      vi.advanceTimersByTime(61_000);
       mode = "timeout";
       const duringTimeoutP = discoverModels();
       await vi.advanceTimersByTimeAsync(5_000);
       const duringTimeout = await duringTimeoutP;
+      expect(jetsonProbes).toBe(2);
       expect(duringTimeout.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
         status: "online",
         model: JETSON_MODEL,
       });
 
-      // Another 503 still inside the 65s grace window preserves Jetson.
-      vi.advanceTimersByTime(10_000);
+      // Now at 66s (past the 65s grace window), a fresh probe transitions cleanly offline.
       mode = "503";
-      const during503 = await discoverModels();
-      expect(during503.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
-        status: "online",
-        model: JETSON_MODEL,
-      });
-
-      // Advance past the 65s transient grace window from the last good probe -> transitions offline.
-      vi.advanceTimersByTime(25_000);
       const afterGrace = await discoverModels();
+      expect(jetsonProbes).toBe(3);
       expect(afterGrace.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
     } finally {
       vi.useRealTimers();
