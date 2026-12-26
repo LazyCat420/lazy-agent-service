@@ -6,11 +6,22 @@ import { TradingToolStream, bindToolResponse } from "../TradingToolStream.ts";
 import { filterTradingPayload, recordPayload, recordProviderSnapshot } from "../learning/TradingLearningBoundary.ts";
 import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
-  POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels, extractPreferredMember,
-  markPoolMemberDown, poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs,
-  poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
-  releasePoolInFlight, selectPoolMember, type PoolMember, type PoolSelection,
+  KvGateTimeoutError, POOL_MEMBERS, acquirePoolInFlight, admitShimKvGate,
+  cachePoolMemberModels, extractPreferredMember, markPoolMemberDown,
+  poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs, poolStats,
+  readGauges, recentPoolMemberModels, recordPoolServed, releasePoolInFlight,
+  selectPoolMember, type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
+import {
+  CANONICAL_UPSTREAM_ALIASES,
+  UPSTREAM_DEFAULT_URLS,
+  canonicalNameForUpstream,
+  resolveUpstreamAlias,
+  resolveUpstreamUrl,
+} from "./VllmTopology.ts";
+import { QueueTimeoutError, UpstreamSemaphore } from "./UpstreamSemaphore.ts";
+
+export { QueueTimeoutError, UpstreamSemaphore };
 import { type Request, type Response } from "express";
 import logger from "../../logger.js";
 import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
@@ -36,50 +47,17 @@ import { STREAMING_DISPATCHER } from "../../utils/openai-compat.ts";
  */
 
 /**
- * Named upstreams — one route per vLLM box, ALL of them behind the shim so a
- * model swap on ANY endpoint can never silently strand the thinking flag
- * again (that is exactly how Gold Spark broke: the swap needed no deploy, so
- * nothing we owned was in the path). Keys are the /vllm-shim/<name> segment;
- * values match PROVIDER_VLLM_{1,2,3}_URL in vault-service/projects.json.
+ * Named upstreams behind `/vllm-shim/<name>`.
+ * Legacy `dell1`/`dell2` are swapped vs physical `dellbox2` (.131) / `dellbox1` (.37);
+ * canonical aliases (`dellbox1`, `dellbox2`, `goldspark`) resolve onto these same keys.
  */
 const UPSTREAMS: Record<string, string> = {
-  "gold-spark": process.env.VLLM_SHIM_GOLD_SPARK_URL || "http://10.0.0.141:8000",
-  // The vision path. :8899 is NOT a second engine — it is a small Python proxy
-  // (Server: BaseHTTP, where :8000 is uvicorn) sitting in front of the SAME
-  // vLLM instance: both report identical kv_cache_size_tokens (1,136,441) and
-  // num_gpu_blocks (12,727). It accepts image payloads, turns them into text,
-  // and forwards; vllm:mm_cache_queries_total stayed 0.0 across ~20 images, so
-  // vLLM itself never sees a picture.
-  //
-  // It is routed here so vision traffic passes through code we own — it is not
-  // part of prism and nothing else was governing it.
-  "gold-spark-vision": process.env.VLLM_SHIM_GOLD_SPARK_VISION_URL || "http://10.0.0.141:8899",
-  // vLLM (nemotron35) on :8000. The llama.cpp Bonsai server that briefly sat
-  // on :8080 is gone (connection refused, 2026-10-19); the 8080-first,
-  // 8000-fallback dance it left behind cost 957 failed connects in one cycle.
-  "jetson": process.env.VLLM_SHIM_JETSON_URL || "http://10.0.0.30:8000",
-  "jetson-2": process.env.VLLM_SHIM_JETSON_2_URL || "http://10.0.0.30:8001",
-  // The Dell boxes (2026-11-03), added so trading-cycle panel seats can spill
-  // off Gold Spark. Both serve DeepSeek-V4.1-Flash-1017 today; the model id is
-  // discovered live from /v1/models, nothing here hardcodes a model name. These
-  // boxes also serve the agent-pool's subagents directly (not through this
-  // shim), so no shim cap: the trading admission controller reads the engine's
-  // own running/waiting counts instead.
-  // NOTE (2026-11-16): the route names dell1/dell2 are legacy and SWAPPED vs
-  // the physical machines — ssh logins dellbox1@10.0.0.37 / dellbox2@10.0.0.131
-  // are ground truth (authoritative table: spark-console boxes.json identity
-  // blocks). Route `dell1` reaches physical dellbox2 (.131), `dell2` reaches
-  // physical dellbox1 (.37). Do not "fix" the IPs to match the route names:
-  // pool members dell1 and dell2 reuse these upstream keys and VLLM_SHIM_DELL1/2_URL
-  // env vars directly (without routing through /vllm-shim/dell1 or /vllm-shim/dell2);
-  // legacy callers still address those paths, while compose defaults for vllm-4/vllm-5
-  // point at pooled `/vllm-shim/qwen`, and instance ids vllm-4/vllm-5 stay permanent.
-  // NOTE: the Dells run one TP=2 cluster whose API is .37 (member `dell2`);
-  // `gold-spark` (10.0.0.141:8000) and `dell2` (10.0.0.37:8888) form the
-  // default VllmPool (`VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2`). Set
-  // `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` if .131 returns standalone.
-  "dell1": process.env.VLLM_SHIM_DELL1_URL || "http://10.0.0.131:8888", // physical dellbox2 (pool member dell1)
-  "dell2": process.env.VLLM_SHIM_DELL2_URL || "http://10.0.0.37:8888", // physical dellbox1 (pool member dell2)
+  "gold-spark": resolveUpstreamUrl("gold-spark")!,
+  "gold-spark-vision": resolveUpstreamUrl("gold-spark-vision")!,
+  jetson: resolveUpstreamUrl("jetson")!,
+  "jetson-2": resolveUpstreamUrl("jetson-2")!,
+  dell1: resolveUpstreamUrl("dell1")!,
+  dell2: resolveUpstreamUrl("dell2")!,
 };
 
 /**
@@ -178,86 +156,6 @@ const QUEUE_TIMEOUT_MS =
     ? Number(process.env.VLLM_SHIM_QUEUE_TIMEOUT_MS)
     : 120_000;
 
-/** Raised when a request waited past QUEUE_TIMEOUT_MS without getting a slot. */
-export class QueueTimeoutError extends Error {}
-
-/**
- * FIFO counting semaphore. Deliberately tiny and dependency-free — it sits on
- * the path every generation takes.
- *
- * Exported for unit tests.
- */
-export class UpstreamSemaphore {
-  private active = 0;
-  private readonly waiters: {
-    resolve: () => void;
-    reject: (e: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  }[] = [];
-
-  constructor(public readonly limit: number) {}
-
-  get inFlight(): number {
-    return this.active;
-  }
-  get queued(): number {
-    return this.waiters.length;
-  }
-
-  /**
-   * Resolve to a release function, or reject with QueueTimeoutError.
-   *
-   * The returned releaser is IDEMPOTENT: the caller releases from a `finally`
-   * that can be reached twice on some error paths, and a double decrement
-   * would silently raise the effective cap — a limiter that loosens itself
-   * under load is worse than none.
-   */
-  async acquire(timeoutMs: number): Promise<() => void> {
-    const releaser = () => {
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        this.release();
-      };
-    };
-
-    if (this.active < this.limit) {
-      this.active += 1;
-      return releaser();
-    }
-
-    return new Promise<() => void>((resolve, reject) => {
-      const entry = {
-        resolve: () => resolve(releaser()),
-        reject,
-        timer: setTimeout(() => {
-          const i = this.waiters.indexOf(entry);
-          if (i >= 0) this.waiters.splice(i, 1);
-          reject(
-            new QueueTimeoutError(
-              `waited ${timeoutMs}ms for a slot (limit ${this.limit}, ${this.waiters.length} still queued)`,
-            ),
-          );
-        }, timeoutMs),
-      };
-      this.waiters.push(entry);
-    });
-  }
-
-  private release(): void {
-    const next = this.waiters.shift();
-    if (next) {
-      // Hand the slot straight over rather than decrementing and re-incrementing
-      // — an intermediate 0 would let an unrelated arrival jump the queue.
-      clearTimeout(next.timer);
-      next.resolve();
-      return;
-    }
-    this.active = Math.max(0, this.active - 1);
-  }
-}
-
 /** One OpenAI-shaped tool call rebuilt from a DeepSeek DSML block. */
 interface DsmlToolCall {
   id: string;
@@ -267,6 +165,7 @@ interface DsmlToolCall {
 
 export interface UpstreamPoolStatusItem {
   name: string;
+  canonical_name?: string;
   ip: string;
   up: boolean;
   served_models: string[];
@@ -671,21 +570,25 @@ export class VllmShimService {
     return body;
   }
 
+  public static readonly CANONICAL_UPSTREAM_ALIASES = CANONICAL_UPSTREAM_ALIASES;
+
+  public static resolveUpstreamAlias(name: string): string {
+    return resolveUpstreamAlias(name);
+  }
+
   /**
    * Resolve /vllm-shim/<name>/<rest> to its upstream. Exported for unit
-   * tests; returns null for unknown upstream names.
+   * tests; returns null for unknown upstream names. Accepts canonical box
+   * aliases (`dellbox1`, `dellbox2`, `goldspark`) alongside legacy names.
    */
   public static resolveUpstream(
     originalUrl: string,
   ): { upstreamUrl: string; originalPath: string; upstreamName: string } | null {
     const match = originalUrl.match(/^\/vllm-shim\/([a-z0-9-]+)(\/.*)?$/);
     if (!match) return null;
-    const upstreamName = match[1];
-    if (!Object.hasOwn(UPSTREAMS, upstreamName)) return null;
-    // Read the env per call so a test (or an env change plus restart) can
-    // repoint a KNOWN upstream; unknown names never become routable this way.
-    const envKey = `VLLM_SHIM_${upstreamName.toUpperCase().replace(/-/g, "_")}_URL`;
-    const upstreamUrl = process.env[envKey] || UPSTREAMS[upstreamName];
+    const upstreamName = resolveUpstreamAlias(match[1]);
+    if (!Object.hasOwn(UPSTREAM_DEFAULT_URLS, upstreamName)) return null;
+    const upstreamUrl = resolveUpstreamUrl(upstreamName);
     if (!upstreamUrl) return null;
     return { upstreamUrl, originalPath: match[2] || "/", upstreamName };
   }
@@ -790,7 +693,8 @@ export class VllmShimService {
 
   /** The GPU an upstream contends for. Exported for tests. */
   public static capacityGroup(upstream: string): string {
-    return CAPACITY_GROUPS[upstream] ?? upstream;
+    const normalized = resolveUpstreamAlias(upstream);
+    return CAPACITY_GROUPS[normalized] ?? normalized;
   }
 
   /**
@@ -836,36 +740,37 @@ export class VllmShimService {
    * env change plus restart takes effect without a rebuild.
    */
   public static upstreamEnabled(upstream: string): boolean {
-    const envVar = OPT_IN_UPSTREAMS[upstream];
+    const envVar = OPT_IN_UPSTREAMS[resolveUpstreamAlias(upstream)];
     if (!envVar) return true;
     return (process.env[envVar] || "").trim() === "1";
   }
 
   /** True while a failed probe has this upstream out of rotation. */
   public static upstreamUnreachable(upstream: string): boolean {
-    return (this.unreachableUntil.get(upstream) || 0) > Date.now();
+    return (this.unreachableUntil.get(resolveUpstreamAlias(upstream)) || 0) > Date.now();
   }
 
   /** Take an upstream out of rotation after a down-status/failed probe. */
   public static markUpstreamUnreachable(upstream: string, reason: string): void {
-    if (this.upstreamUnreachable(upstream)) return; // log once per cooldown
+    const normalized = resolveUpstreamAlias(upstream);
+    if (this.upstreamUnreachable(normalized)) return; // log once per cooldown
     logger.warn(
-      `[VllmShim] upstream "${upstream}" marked unreachable for ` +
+      `[VllmShim] upstream "${normalized}" marked unreachable for ` +
         `${UPSTREAM_UNAVAILABLE_COOLDOWN_MS}ms: ${reason}`,
     );
-    this.unreachableUntil.set(upstream, Date.now() + UPSTREAM_UNAVAILABLE_COOLDOWN_MS);
-    this.unreachableReason.set(upstream, reason);
+    this.unreachableUntil.set(normalized, Date.now() + UPSTREAM_UNAVAILABLE_COOLDOWN_MS);
+    this.unreachableReason.set(normalized, reason);
   }
 
   /** Cache of known active models by upstream name. */
   private static readonly activeModelsByUpstream = new Map<string, string>();
 
   public static getActiveModel(upstream: string): string | undefined {
-    return this.activeModelsByUpstream.get(upstream);
+    return this.activeModelsByUpstream.get(resolveUpstreamAlias(upstream));
   }
 
   public static setActiveModel(upstream: string, model: string): void {
-    this.activeModelsByUpstream.set(upstream, model);
+    this.activeModelsByUpstream.set(resolveUpstreamAlias(upstream), model);
   }
 
   public static clearActiveModels(): void {
@@ -900,6 +805,13 @@ export class VllmShimService {
     } catch {
       return fallback;
     }
+  }
+
+  private static buildUpstreamStatusItem(
+    base: Omit<UpstreamPoolStatusItem, "canonical_name">,
+  ): UpstreamPoolStatusItem {
+    const canonicalName = canonicalNameForUpstream(base.name);
+    return canonicalName ? { ...base, canonical_name: canonicalName } : base;
   }
 
   private static async probeSingleUpstreamStatus(
@@ -940,7 +852,7 @@ export class VllmShimService {
     }
 
     const inFlight = Math.max(sem?.inFlight ?? 0, memberStats?.inFlight ?? 0);
-    return {
+    return this.buildUpstreamStatusItem({
       name,
       ip,
       up,
@@ -950,7 +862,7 @@ export class VllmShimService {
       in_flight: inFlight,
       max_concurrent: maxConcurrent,
       cooldown_remaining_ms: cooldownMs,
-    };
+    });
   }
 
   public static async getPoolAndUpstreamStatus(): Promise<PoolAndUpstreamStatusResponse> {
@@ -1077,41 +989,47 @@ export class VllmShimService {
     return { handled: false, body: nextBody, toolContextToken };
   }
 
+  private static sendKvGateShed(res: Response, upstreamName: string, queueDepth: number, maxQueueDepth: number): void {
+    this.queueStats.shed += 1;
+    res.status(503).setHeader("Retry-After", "5").json({
+      error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${queueDepth}, limit=${maxQueueDepth}). Retry.`,
+    });
+  }
+
   private static async acquireUpstreamGate(
     isGated: boolean,
     upstreamName: string,
     originalPath: string,
     res: Response,
+    holdsPoolReservation = false,
   ): Promise<{ shed: boolean; release: (() => void) | null }> {
     if (!isGated) return { shed: false, release: null };
+    const kv = await admitShimKvGate(upstreamName, holdsPoolReservation);
+    if (!kv.allowed && kv.status) {
+      this.sendKvGateShed(res, upstreamName, kv.status.queueDepth, kv.status.maxQueueDepth);
+      return { shed: true, release: null };
+    }
+    const releaseKv = kv.release;
     const sem = this.semaphoreFor(upstreamName);
-    if (!sem) return { shed: false, release: null };
+    if (!sem) return { shed: false, release: releaseKv };
 
     const waitStart = Date.now();
     try {
-      const release = await sem.acquire(QUEUE_TIMEOUT_MS);
+      const releaseSem = await sem.acquire(QUEUE_TIMEOUT_MS);
       const waited = Date.now() - waitStart;
       this.queueStats.admitted += 1;
       this.queueStats.waitedMs += waited;
       this.queueStats.worstWaitMs = Math.max(this.queueStats.worstWaitMs, waited);
       this.queueStats.worstDepth = Math.max(this.queueStats.worstDepth, sem.queued);
       this.reportQueue();
-      return { shed: false, release };
+      return { shed: false, release: () => { releaseSem(); releaseKv(); } };
     } catch (e: any) {
+      releaseKv();
       this.queueStats.shed += 1;
-      logger.warn(
-        `[VllmShim] SHED ${originalPath} on ${upstreamName}: ${e.message}. ` +
-          `The cap is holding but the queue is longer than it can drain — ` +
-          `either the box is degraded or the caller's own limiter is too loose.`,
-      );
-      res
-        .status(503)
-        .setHeader("Retry-After", "5")
-        .json({
-          error:
-            `vllm-shim: no capacity on ${upstreamName} after ${QUEUE_TIMEOUT_MS}ms ` +
-            `(limit ${sem.limit}). Retry.`,
-        });
+      logger.warn(`[VllmShim] SHED ${originalPath} on ${upstreamName}: ${e.message}.`);
+      res.status(503).setHeader("Retry-After", "5").json({
+        error: `vllm-shim: no capacity on ${upstreamName} after ${QUEUE_TIMEOUT_MS}ms (limit ${sem.limit}). Retry.`,
+      });
       return { shed: true, release: null };
     }
   }
@@ -1597,7 +1515,16 @@ export class VllmShimService {
     const preparedBody = await this.prepareProxyBody(req, res, basePath);
     if (preparedBody.handled) return;
 
-    const selection = await selectPoolMember({ body: preparedBody.body, headers: req.headers });
+    let selection: PoolSelection;
+    try {
+      selection = await selectPoolMember({ body: preparedBody.body, headers: req.headers });
+    } catch (err) {
+      if (err instanceof KvGateTimeoutError) {
+        this.sendKvGateShed(res, err.status.member, err.status.queueDepth, err.status.maxQueueDepth);
+        return;
+      }
+      throw err;
+    }
     await this.proxyPrepared(
       req,
       res,
@@ -1667,7 +1594,7 @@ export class VllmShimService {
     try {
       for (let i = 0; i < attempts.length; i++) {
         const member = attempts[i];
-        const gate = await this.acquireUpstreamGate(isGated, member.name, originalPath, res);
+        const gate = await this.acquireUpstreamGate(isGated, member.name, originalPath, res, heldMember === member.name);
         if (gate.shed) return;
         const upstreamAbortController = new AbortController();
         const targetUrl = `${member.url}${originalPath}`;

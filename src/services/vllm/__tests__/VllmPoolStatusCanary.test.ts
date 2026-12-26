@@ -1,6 +1,6 @@
-import { EventEmitter } from "node:events";
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shimResponse } from "./shimTestHelper.ts";
 
 vi.hoisted(() => {
   process.env.VLLM_SHIM_POOL_MEMBERS = "dell2,dell1";
@@ -9,7 +9,7 @@ vi.hoisted(() => {
 import { VllmShimService, type PoolAndUpstreamStatusResponse } from "../VllmShimService.js";
 import { markPoolMemberDown, resetPoolState } from "../VllmPool.js";
 
-const GOLD_SPARK = "http://10.0.0.141:8000";
+const GOLD_SPARK = "http://10.0.0.141:8001";
 const JETSON = "http://10.0.0.30:8000";
 const JETSON_2 = "http://10.0.0.30:8001";
 const D131 = "http://10.0.0.131:8888"; // dell1
@@ -21,37 +21,6 @@ interface UpstreamMockSpec {
   running?: number;
   waiting?: number;
   modelsStatus?: number;
-}
-
-function shimResponse() {
-  return Object.assign(new EventEmitter(), {
-    statusCode: 200,
-    headersSent: false,
-    output: "",
-    headers: {} as Record<string, string>,
-    status(code: number) {
-      this.statusCode = code;
-      return this;
-    },
-    setHeader(key: string, value: string) {
-      this.headers[key] = value;
-      return this;
-    },
-    flushHeaders() {
-      this.headersSent = true;
-    },
-    write(value: unknown) {
-      this.output += typeof value === "string" ? value : Buffer.from(value as Uint8Array).toString();
-    },
-    end(value?: unknown) {
-      if (value) this.write(value);
-      return this;
-    },
-    json(value: unknown) {
-      this.output = JSON.stringify(value);
-      return this;
-    },
-  });
 }
 
 async function getJson(path: string): Promise<{ statusCode: number; body: PoolAndUpstreamStatusResponse }> {

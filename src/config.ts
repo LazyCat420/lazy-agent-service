@@ -65,6 +65,23 @@ function getModels(inputType: string, outputType: string): ModelDefinition[] {
   });
 }
 
+const JSON_MODE_PROVIDERS = new Set<string>([
+  PROVIDERS.OPENAI,
+  PROVIDERS.GOOGLE,
+  PROVIDERS.VLLM,
+  PROVIDERS.LM_STUDIO,
+  PROVIDERS.LLAMA_CPP,
+]);
+
+/** Whether a model's provider supports OpenAI-compatible `response_format` JSON mode. */
+export function supportsJsonModeForModel(
+  modelType: string | undefined,
+  provider: string,
+): boolean {
+  if (modelType !== MODEL_TYPES.CONVERSATION) return false;
+  return JSON_MODE_PROVIDERS.has(provider) || provider.startsWith(`${PROVIDERS.VLLM}-`);
+}
+
 function assignModelCapabilityFlags(
   entry: ModelOptionEntry,
   model: ModelDefinition,
@@ -76,11 +93,7 @@ function assignModelCapabilityFlags(
     entry.webSearch = modelRecord.webSearch as boolean | string;
   }
   if (modelRecord.assistantImages === false) entry.assistantImages = false;
-  const supportsJsonMode =
-    model.modelType === MODEL_TYPES.CONVERSATION &&
-    (model.provider === PROVIDERS.OPENAI ||
-      model.provider === PROVIDERS.GOOGLE);
-  if (supportsJsonMode) {
+  if (supportsJsonModeForModel(model.modelType, model.provider)) {
     entry.jsonMode = true;
   }
   if (modelRecord.codeExecution) entry.codeExecution = true;

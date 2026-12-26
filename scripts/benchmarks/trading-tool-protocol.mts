@@ -4,11 +4,12 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { applyTradingToolProtocol } from "../../src/services/TradingToolProtocol.ts";
+import { GOLD_SPARK_DEFAULT_URL } from "../../src/services/vllm/VllmTopology.ts";
 
 if (process.env.TOOL_PROTOCOL_PROBE !== "1") throw new Error("Set TOOL_PROTOCOL_PROBE=1 explicitly");
 const output = process.env.TOOL_PROTOCOL_OUTPUT || "/tmp/trading-tool-protocol-probe.json";
 if (fs.existsSync(output)) throw new Error("Output already exists; preserve every attempt");
-const endpoint = process.env.TOOL_PROTOCOL_ENDPOINT || "http://10.0.0.141:8000";
+const endpoint = process.env.TOOL_PROTOCOL_ENDPOINT || GOLD_SPARK_DEFAULT_URL;
 const model = process.env.TOOL_PROTOCOL_MODEL || "GLM-5.3-Flash-EXL3";
 const cases = [
   { id: "market_after_ack", name: "get_market_data", args: { ticker: "EVLT" },

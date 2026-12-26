@@ -26,6 +26,7 @@ import {
   normalizeUsage,
 } from "../utils/openai-compat.ts";
 import type { InputMessage } from "../utils/openai-compat.ts";
+import { resolveOpenAIResponseFormat } from "../utils/responseFormat.ts";
 import { extractToolContext } from "../services/TradingToolContext.ts";
 import { bindRecoveredToolArgs } from "../services/TradingToolStream.ts";
 import { currentRequestPriority } from "../services/RequestPriority.ts";
@@ -94,6 +95,13 @@ function applyVllmToolsAndThinking(
 ): void {
   if (payload.max_tokens !== undefined && Number(payload.max_tokens) < 1) {
     delete payload.max_tokens;
+  }
+  const responseFormat = resolveOpenAIResponseFormat(
+    options.responseFormat,
+    options.responseSchema,
+  );
+  if (responseFormat) {
+    payload.response_format = responseFormat;
   }
   const tools = convertToolsToOpenAI(options.tools);
   if (tools) {

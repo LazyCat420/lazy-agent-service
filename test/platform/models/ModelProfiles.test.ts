@@ -30,6 +30,7 @@ describe("family and lightweight detection", () => {
     expect(modelFamilyOf("llama-3.2-3b-instruct")).toBe("llama");
     expect(modelFamilyOf("gpt-oss-20b")).toBe("gpt-oss");
     expect(modelFamilyOf("Mistral-Nemotron-12B")).toBe("nemotron");
+    expect(modelFamilyOf("Inkling-2-Small")).toBe("inkling");
     expect(modelFamilyOf("claude-sonnet-5")).toBe("claude");
     expect(modelFamilyOf("mystery-model")).toBe("unknown");
   });

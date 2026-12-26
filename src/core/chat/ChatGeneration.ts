@@ -164,7 +164,7 @@ const NON_NULL_OPTION_KEYS = [
   "functionCallingEnabled",
   "agenticLoopEnabled",
   "forceImageGeneration",
-  "responseFormat",
+  "responseFormat", "responseSchema",
   "serviceTier",
   "textOnly",
   "autoApprove",

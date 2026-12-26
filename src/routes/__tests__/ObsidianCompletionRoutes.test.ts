@@ -87,7 +87,7 @@ describe("Obsidian completion routes", () => {
 
     const id = crypto.randomUUID();
     const body = {
-      target: "http://10.0.0.141:8000/v1",
+      target: "http://10.0.0.141:8001/v1",
       payload: { model: "test-model", messages: [{ role: "user", content: "Reply with the vault result." }] },
     };
     const first = await fetch(`${base}/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -123,7 +123,7 @@ describe("Obsidian completion routes", () => {
     const scope = JSON.stringify(["test-project", "test-user"]);
     const id = crypto.randomUUID();
     const body = {
-      target: "http://10.0.0.141:8000/v1",
+      target: "http://10.0.0.141:8001/v1",
       payload: { model: "test-model", messages: [{ role: "user", content: "long job" }] },
     };
     expect((await fetch(`${base}/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).status).toBe(202);
@@ -161,7 +161,7 @@ describe("Obsidian completion routes", () => {
     const address = server.address() as { port: number };
     const base = `http://127.0.0.1:${address.port}/obsidian-completions`;
     const id = crypto.randomUUID();
-    const body = { target: "http://10.0.0.141:8000/v1", payload: { model: "test-model", messages: [{ role: "user", content: "story" }] } };
+    const body = { target: "http://10.0.0.141:8001/v1", payload: { model: "test-model", messages: [{ role: "user", content: "story" }] } };
     await fetch(`${base}/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const scope = JSON.stringify(["test-project", "test-user"]);
 
@@ -193,7 +193,7 @@ describe("Obsidian completion routes", () => {
     const address = server.address() as { port: number };
     const base = `http://127.0.0.1:${address.port}/obsidian-completions`;
     const id = crypto.randomUUID();
-    const body = { target: "http://10.0.0.141:8000/v1", payload: { model: "test-model", messages: [{ role: "user", content: "hi" }] } };
+    const body = { target: "http://10.0.0.141:8001/v1", payload: { model: "test-model", messages: [{ role: "user", content: "hi" }] } };
     await fetch(`${base}/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     await vi.waitFor(() => expect(jobs.get(JSON.stringify(["test-project", "test-user"]), id)?.status).toBe("completed"));
     const done = jobs.get(JSON.stringify(["test-project", "test-user"]), id)!;
@@ -221,7 +221,7 @@ describe("Obsidian completion routes", () => {
     server = await new Promise<http.Server>((resolve) => { const instance = app.listen(0, "127.0.0.1", () => resolve(instance)); });
     const address = server.address() as { port: number };
     const id = crypto.randomUUID();
-    const body = { target: "http://10.0.0.141:8000/v1", payload: { model: "GLM", messages: [{ role: "user", content: "news today" }], tools: [] } };
+    const body = { target: "http://10.0.0.141:8001/v1", payload: { model: "GLM", messages: [{ role: "user", content: "news today" }], tools: [] } };
     await fetch(`http://127.0.0.1:${address.port}/obsidian-completions/${id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     const scope = JSON.stringify(["test-project", "test-user"]);
     await vi.waitFor(() => expect(jobs.get(scope, id)?.status).toBe("completed"));

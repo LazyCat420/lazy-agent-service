@@ -47,6 +47,7 @@ export type ModelFamily =
   | "mistral"
   | "deepseek"
   | "glm"
+  | "inkling"
   | "claude"
   | "openai"
   | "gemini"
@@ -123,6 +124,7 @@ const FAMILY_TRAITS: Record<ModelFamily, FamilyTraits> = {
   mistral: { efforts: null, contextWindow: 131_072 },
   deepseek: { efforts: ["none", "low", "medium", "high"], contextWindow: 163_840 },
   glm: { efforts: ["none", "low", "medium", "high"], contextWindow: 131_072 },
+  inkling: { efforts: ["none", "minimal", "low", "medium", "high", "xhigh"], contextWindow: 524_288 },
   // Claude 4.7+: adaptive thinking / locked sampling — no sampling at all.
   claude: {
     rejectedParameters: ["temperature", "topP", "topK"],
@@ -154,6 +156,7 @@ const FAMILY_PATTERNS: Array<[RegExp, ModelFamily]> = [
   [/mistral|mixtral/i, "mistral"],
   [/deepseek/i, "deepseek"],
   [/\bglm/i, "glm"],
+  [/inkling/i, "inkling"],
   [/claude/i, "claude"],
   [/^gpt|^o\d|openai/i, "openai"],
   [/gemini/i, "gemini"],

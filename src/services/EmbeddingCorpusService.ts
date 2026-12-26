@@ -164,7 +164,13 @@ export async function reembedCorpus(
 async function embedWithRetry(items: { text: string }[], result: PassResult): Promise<(number[] | null)[]> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await EmbeddingGemma2Client.embedMany(items.map(item => item.text), "document");
+      return await EmbeddingGemma2Client.embedMany(
+        items.map(item => item.text),
+        "document",
+        768,
+        undefined,
+        "low",
+      );
     } catch (error) {
       const code = statusCode(error);
       if (code === 429 && attempt < BUSY_RETRIES) { await sleep(5_000 * (attempt + 1)); continue; }
@@ -175,7 +181,7 @@ async function embedWithRetry(items: { text: string }[], result: PassResult): Pr
   const vectors: (number[] | null)[] = [];
   for (const item of items) {
     try {
-      vectors.push((await EmbeddingGemma2Client.embedMany([item.text], "document"))[0]);
+      vectors.push((await EmbeddingGemma2Client.embedMany([item.text], "document", 768, undefined, "low"))[0]);
     } catch (error) {
       const code = statusCode(error);
       if (code !== 400 && code !== 413) throw error;

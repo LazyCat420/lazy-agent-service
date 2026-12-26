@@ -43,7 +43,7 @@ describe("VllmShimService.translateChatTemplateKwargs", () => {
 describe("VllmShimService.resolveUpstream", () => {
   it("routes gold-spark to the DGX", () => {
     const r = VllmShimService.resolveUpstream("/vllm-shim/gold-spark/v1/chat/completions");
-    expect(r?.upstreamUrl).toBe("http://10.0.0.141:8000");
+    expect(r?.upstreamUrl).toBe("http://10.0.0.141:8001");
     expect(r?.originalPath).toBe("/v1/chat/completions");
   });
 

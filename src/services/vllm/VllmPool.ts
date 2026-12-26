@@ -1,23 +1,18 @@
 import { createHash } from "node:crypto";
 import logger from "../../logger.js";
+import { resolveUpstreamAlias, resolveUpstreamMember } from "./VllmTopology.ts";
+import {
+  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, admitShimKvGateWithReader,
+  computeKvQueueDepth, enforceKvMetricsGateWithReader, evaluateKvMetricsGate,
+  isKvGatedMember, resolveKvGatePollMs, resolveKvGateTimeoutMs,
+  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
+} from "./VllmKvMetricsGate.ts";
 
 /**
- * The shared local vLLM request pool behind `/vllm-shim/qwen` (legacy route name;
- * kept as-is because callers' PROVIDER_VLLM_*_URL entries point at it).
- *
- * Members come from `VLLM_SHIM_POOL_MEMBERS` (comma-separated upstream names,
- * trimmed, empty entries dropped). The default is `dell2` (`10.0.0.37:8888`,
- * physical `dellbox1`, the sole API head node of the 4× DGX Spark TP=4
- * DeepSeek-1214 cluster across `dellbox1`, `dellbox2`, `msi-spark`, and
- * `gold-spark`). Set `VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2,dell1` only if
- * `gold-spark` (`10.0.0.141`) or `dell1` (`10.0.0.131`) runs standalone again.
- *
- * Load is `requests_running + requests_waiting` from each engine's `/metrics`
- * (`num_requests_running` / `num_requests_waiting` on vLLM and legacy
- * TensorFold), plus this shim's in-flight count for that member. Only live
- * members serving the same discovered `/v1/models` model ID are pooled together
- * unless an explicit `x-pool-prefer-member` / `preferredMember` pin targets a
- * specific box for paired A/A calls.
+ * Shared local vLLM request pool behind `/vllm-shim/qwen` (legacy route name).
+ * Members come from `VLLM_SHIM_POOL_MEMBERS` (default `dell2`, physical
+ * `dellbox1` at `10.0.0.37:8888`). Load is `running + waiting` from `/metrics`
+ * plus this shim's in-flight count.
  */
 
 export interface PoolMember {
@@ -32,11 +27,7 @@ export interface PoolMember {
 /** Pool used when `VLLM_SHIM_POOL_MEMBERS` is unset or empty. */
 const DEFAULT_POOL_MEMBERS = "dell2";
 
-const MEMBER_URL_DEFAULTS: Record<string, (env: NodeJS.ProcessEnv) => string> = {
-  "gold-spark": (env) => env.VLLM_SHIM_GOLD_SPARK_URL || "http://10.0.0.141:8000",
-  dell2: (env) => env.VLLM_SHIM_DELL2_URL || "http://10.0.0.37:8888", // physical dellbox1
-  dell1: (env) => env.VLLM_SHIM_DELL1_URL || "http://10.0.0.131:8888", // physical dellbox2
-};
+const POOL_MEMBER_ALLOWLIST = new Set(["gold-spark", "dell2", "dell1"]);
 
 /**
  * Build the pool from a `VLLM_SHIM_POOL_MEMBERS` spec. Pure (env injectable) so
@@ -51,22 +42,16 @@ export function buildPoolMembers(
   const raw = spec === undefined || spec.trim() === "" ? DEFAULT_POOL_MEMBERS : spec;
   const members: PoolMember[] = [];
   const seen = new Set<string>();
-  for (const name of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
+  for (const rawName of raw.split(",").map((n) => n.trim()).filter((n) => n.length > 0)) {
+    const name = resolveUpstreamAlias(rawName);
     if (seen.has(name)) continue;
-    const url = MEMBER_URL_DEFAULTS[name]?.(env);
-    if (!url) {
-      logger.warn(`[VllmPool] unknown pool member "${name}" in VLLM_SHIM_POOL_MEMBERS; skipping`);
-      continue;
-    }
-    let ip: string;
-    try {
-      ip = new URL(url).hostname;
-    } catch {
-      logger.warn(`[VllmPool] unparsable URL for pool member "${name}": ${url}; skipping`);
+    const member = POOL_MEMBER_ALLOWLIST.has(name) ? resolveUpstreamMember(name, env) : null;
+    if (!member) {
+      logger.warn(`[VllmPool] unknown or invalid pool member "${rawName}" in VLLM_SHIM_POOL_MEMBERS; skipping`);
       continue;
     }
     seen.add(name);
-    members.push({ name, url, ip });
+    members.push(member);
   }
   // A spec whose every entry was skipped would leave selection with nothing to
   // pick; fall back to the known-good default rather than crash per request.
@@ -77,42 +62,19 @@ export function buildPoolMembers(
 }
 
 /**
- * The pool. Route names are legacy and swapped (see UPSTREAMS in
- * VllmShimService): `dell2` reaches physical dellbox1@10.0.0.37 and `dell1`
- * reaches physical dellbox2@10.0.0.131. The `ip` field is the physical truth
- * and is what callers see in `x-pool-box`.
+ * Default pool members (`dell2` -> dellbox1@10.0.0.37, `dell1` -> dellbox2@10.0.0.131).
  */
 export const POOL_MEMBERS: readonly PoolMember[] = buildPoolMembers(
   process.env.VLLM_SHIM_POOL_MEMBERS,
 );
 
-/** Members currently held out of rotation after a failed connect (ms). */
 const MEMBER_DOWN_COOLDOWN_MS = 30_000;
-
-/**
- * Consecutive `/v1/models` failures before a member leaves rotation. One ~4 s
- * timeout (configurable via `VLLM_SHIM_POOL_PROBE_TIMEOUT_MS`) is not evidence of a dead box: with a single strike, a simultaneous
- * blip on both Dells would otherwise produce a 503 storm while both engines
- * are serving. Two strikes are.
- */
 const PROBE_STRIKE_LIMIT = 2;
-
-/** Engine gauge cache lifetime — short on purpose (see module note). */
 const GAUGE_TTL_MS = 1_000;
-
-/** Max age before a carried-forward gauge reading from a failing `/metrics` scrape expires back to 0. */
 const GAUGE_STALE_MAX_MS = 10_000;
-
-/** `/v1/models` liveness/model-id cache lifetime. */
 const MODEL_TTL_MS = 10_000;
-
-/** Short re-probe delay after a strike-1 transient `/v1/models` blip. */
 const MODEL_RETRY_TTL_MS = 2_000;
-
-/** How long a session's affinity survives without another request. */
 const AFFINITY_TTL_MS = 600_000;
-
-/** Cap on the affinity map so a stream of unique callers cannot leak it. */
 const AFFINITY_MAX_ENTRIES = 2_048;
 
 /** Model ids the shim never treats as generation models (mirrors NON_LLM_MODELS). */
@@ -129,6 +91,7 @@ interface GaugeSample {
   scrapedAt: number;
   running: number;
   waiting: number;
+  inFlightAtScrape: number;
 }
 
 interface HealthSample {
@@ -198,16 +161,7 @@ export function poolAffinityKeys(): string[] {
   return [...affinity.keys()];
 }
 
-/**
- * Sum a Prometheus gauge family out of a `/metrics` body.
- *
- * Accepts TensorFold (`tensorfold:requests_running` / `..._waiting`, the names
- * the live engine exports, plus the legacy `tensorfold:num_requests_*` alias),
- * vLLM (`vllm:num_requests_running` / `..._waiting`), and SGLang
- * (`sglang:num_running_reqs` / `sglang:num_queue_reqs`). All
- * label sets of the first matching family are summed, so a per-model split
- * still reports the box's true load. Exported for unit tests.
- */
+/** Sum Prometheus running/waiting gauges across TensorFold, vLLM, SGLang, or bare names. */
 export function parsePoolGauges(text: string): { running: number; waiting: number } {
   const family = (names: string[]): number | null => {
     for (const name of names) {
@@ -233,6 +187,7 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
         "tensorfold:num_requests_running",
         "vllm:num_requests_running",
         "sglang:num_running_reqs",
+        "num_requests_running",
       ]) ?? 0,
     waiting:
       family([
@@ -240,6 +195,7 @@ export function parsePoolGauges(text: string): { running: number; waiting: numbe
         "tensorfold:num_requests_waiting",
         "vllm:num_requests_waiting",
         "sglang:num_queue_reqs",
+        "num_requests_waiting",
       ]) ?? 0,
   };
 }
@@ -282,30 +238,41 @@ export function poolMemberDown(member: PoolMember): boolean {
 
 /** Remaining cooldown in ms for a pool member (0 when active). */
 export function poolMemberCooldownMs(name: string): number {
-  const until = downUntil.get(name) || 0;
+  const until = downUntil.get(resolveUpstreamAlias(name)) || 0;
   return Math.max(0, until - Date.now());
 }
 
 /** Take a member out of rotation after a failed connect (exported for tests). */
 export function markPoolMemberDown(name: string): void {
-  const member = POOL_MEMBERS.find((m) => m.name === name);
+  const normalized = resolveUpstreamAlias(name);
+  const member = POOL_MEMBERS.find((m) => m.name === normalized);
   if (member) markDown(member, "connect failed");
 }
 
 /** Count a request this shim has in flight to a member. */
 export function acquirePoolInFlight(name: string): void {
-  inFlight.set(name, (inFlight.get(name) || 0) + 1);
+  const normalized = resolveUpstreamAlias(name);
+  inFlight.set(normalized, (inFlight.get(normalized) || 0) + 1);
 }
 
 /** Drop one in-flight count; a no-op at zero so a double release cannot go negative. */
 export function releasePoolInFlight(name: string): void {
-  const current = inFlight.get(name) || 0;
-  if (current > 0) inFlight.set(name, current - 1);
+  const normalized = resolveUpstreamAlias(name);
+  const current = inFlight.get(normalized) || 0;
+  if (current > 0) {
+    const next = current - 1;
+    inFlight.set(normalized, next);
+    const cached = gaugeCache.get(normalized);
+    if (cached && cached.inFlightAtScrape > next) {
+      cached.inFlightAtScrape = next;
+    }
+  }
 }
 
 /** Attribute one delivered response to the member that served it. */
 export function recordPoolServed(name: string): void {
-  served.set(name, (served.get(name) || 0) + 1);
+  const normalized = resolveUpstreamAlias(name);
+  served.set(normalized, (served.get(normalized) || 0) + 1);
 }
 
 export function poolProbeTimeoutMs(): number {
@@ -333,7 +300,12 @@ export async function readGauges(member: PoolMember): Promise<GaugeSample> {
       if (response.ok) {
         const parsed = parsePoolGauges(await response.text());
         const now = Date.now();
-        const sample: GaugeSample = { at: now, scrapedAt: now, ...parsed };
+        const sample: GaugeSample = {
+          at: now,
+          scrapedAt: now,
+          ...parsed,
+          inFlightAtScrape: inFlight.get(member.name) || 0,
+        };
         gaugeCache.set(member.name, sample);
         return sample;
       }
@@ -345,8 +317,14 @@ export async function readGauges(member: PoolMember): Promise<GaugeSample> {
     const keepPrior =
       cached && cached.scrapedAt > 0 && now - cached.scrapedAt < GAUGE_STALE_MAX_MS;
     const fallback: GaugeSample = keepPrior
-      ? { at: now, scrapedAt: cached.scrapedAt, running: cached.running, waiting: cached.waiting }
-      : { at: now, scrapedAt: 0, running: 0, waiting: 0 };
+      ? {
+          at: now,
+          scrapedAt: cached.scrapedAt,
+          running: cached.running,
+          waiting: cached.waiting,
+          inFlightAtScrape: cached.inFlightAtScrape,
+        }
+      : { at: now, scrapedAt: 0, running: 0, waiting: 0, inFlightAtScrape: 0 };
     gaugeCache.set(member.name, fallback);
     return fallback;
   })().finally(() => gaugePending.delete(member.name));
@@ -413,15 +391,7 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
   return promise;
 }
 
-/**
- * Derive the session key that pins a request to its previous box.
- *
- * Order: OpenAI `user` field, `x-session-id` header, then a hash of the first
- * system + user message prefix (callers that send neither still get affinity
- * for the same conversation prefix). Returns null when nothing identifies the
- * session — those requests are pure least-loaded.
- */
-/** Shape the pool reads off a request: the parsed body and the raw headers. */
+/** Derive session affinity key: `user`, `x-session-id`, or first system+user prefix hash. */
 export interface PoolRequestShape {
   body?: Record<string, unknown> | undefined;
   headers?: Record<string, unknown> | undefined;
@@ -433,11 +403,11 @@ export interface PoolRequestShape {
 
 export function extractPreferredMember(req: PoolRequestShape): string | null {
   if (typeof req.preferredMember === "string" && req.preferredMember.trim()) {
-    return req.preferredMember.trim();
+    return resolveUpstreamAlias(req.preferredMember);
   }
   const raw = req.headers?.["x-pool-prefer-member"];
   const val = Array.isArray(raw) ? raw[0] : raw;
-  return typeof val === "string" && val.trim() ? val.trim() : null;
+  return typeof val === "string" && val.trim() ? resolveUpstreamAlias(val) : null;
 }
 
 export function poolSessionKey(req: PoolRequestShape): string | null {
@@ -479,11 +449,7 @@ function pruneAffinity(): void {
   }
 }
 
-/**
- * Record (or refresh) a session's box. Delete-then-set is what makes the map
- * LRU: `Map.set` on an existing key keeps its original insertion position, so
- * without the delete a hot session would be evicted like a cold one.
- */
+/** Record or refresh a session's box in LRU order (delete-then-set). */
 function rememberAffinity(key: string, member: string): void {
   affinity.delete(key);
   affinity.set(key, { member, at: Date.now() });
@@ -534,14 +500,9 @@ function choosePoolCandidate(
 }
 
 /**
- * Pick the member for one request.
- *
- * Only members that pass the two-strike liveness probe are candidates; when
- * every member is out of rotation the least recently failed one is returned
- * anyway, so a simultaneous probe blip never turns into a 503 storm. The
- * chosen member's in-flight count is incremented here (at selection time) so
- * a burst spreads before the gauges catch up; the caller MUST release it via
- * `releasePoolInFlight`.
+ * Pick the member for one request from live candidates; falls back to the
+ * least recently failed member if all are out of rotation. Increments the
+ * chosen member's in-flight count (caller MUST call `releasePoolInFlight`).
  */
 async function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return await promise;
@@ -568,12 +529,13 @@ async function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise
 
 type MemberHealth = Awaited<ReturnType<typeof probeHealth>>;
 
-function buildFallbackPoolSelection(params: {
+async function buildFallbackPoolSelection(params: {
   loads: Record<string, number>;
   sessionKey: string | null;
   preferred: string | null;
   modelsByMember: Record<string, string>;
-}): PoolSelection {
+  signal?: AbortSignal;
+}): Promise<PoolSelection> {
   const fallback = POOL_MEMBERS.reduce((a, b) =>
     (lastFailureAt.get(a.name) ?? 0) <= (lastFailureAt.get(b.name) ?? 0) ? a : b,
   );
@@ -581,7 +543,11 @@ function buildFallbackPoolSelection(params: {
     `[VllmPool] every member is out of rotation; trying the least recently ` +
       `failed one (${fallback.name} / ${fallback.ip}) instead of shedding the request`,
   );
-  acquirePoolInFlight(fallback.name);
+  if (isKvGatedMember(fallback) && resolveKvMaxQueueDepth() > 0) {
+    await reserveKvGatedMember(fallback, params.signal);
+  } else {
+    acquirePoolInFlight(fallback.name);
+  }
   return {
     member: fallback,
     candidates: [fallback],
@@ -665,7 +631,13 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
   const preferred = extractPreferredMember(req);
   const live = POOL_MEMBERS.filter((m) => healthByName.get(m.name)?.up);
   if (live.length === 0) {
-    return buildFallbackPoolSelection({ loads, sessionKey, preferred, modelsByMember });
+    return buildFallbackPoolSelection({
+      loads,
+      sessionKey,
+      preferred,
+      modelsByMember,
+      signal: req.signal,
+    });
   }
 
   const targetModel = resolveTargetPoolModel({ live, healthByName, loads, req, sessionKey, preferred });
@@ -676,7 +648,11 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
   if (candidates.length === 0) candidates = [...live];
 
   const { chosen, sameBoxFallback } = choosePoolCandidate(candidates, loads, sessionKey, preferred);
-  acquirePoolInFlight(chosen.name);
+  if (resolveKvMaxQueueDepth() > 0 && isKvGatedMember(chosen)) {
+    await reserveKvGatedMember(chosen, req.signal);
+  } else {
+    acquirePoolInFlight(chosen.name);
+  }
   if (sessionKey) rememberAffinity(sessionKey, chosen.name);
   const ordered = [chosen, ...candidates.filter((m) => m.name !== chosen.name)];
   return { member: chosen, candidates: ordered, loads, sessionKey, preferred, sameBoxFallback, modelsByMember };
@@ -725,3 +701,48 @@ export function poolStats(): PoolStats {
     served: Object.fromEntries(POOL_MEMBERS.map((m) => [m.name, served.get(m.name) || 0])),
   };
 }
+
+export { DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, type KvMetricsGateStatus };
+
+const kvGateReader = {
+  readGauges,
+  poolMembers: POOL_MEMBERS,
+  localInFlight: (name: string) => inFlight.get(resolveUpstreamAlias(name)) || 0,
+};
+
+/** Cached (1s TTL) `/metrics` queue-depth check (`running + waiting` + local burst delta). */
+export const checkKvMetricsGate = (target?: PoolMember | string, maxQueueDepth?: number) =>
+  evaluateKvMetricsGate(kvGateReader, target, maxQueueDepth);
+
+/** Wait until the cached `/metrics` queue depth drops below `maxQueueDepth`. */
+export const waitForKvMetricsGate = (target?: PoolMember | string, opts?: KvGateOptions) =>
+  waitKvMetricsGate(kvGateReader, target, opts);
+
+/** Wait for the KV metrics gate and throw `KvGateTimeoutError` if still saturated. */
+export const enforceKvMetricsGate = (target?: PoolMember | string, opts?: KvGateOptions) =>
+  enforceKvMetricsGateWithReader(kvGateReader, target, opts);
+
+/** Atomically check the KV gate and claim a local in-flight slot so concurrent bursts cannot overrun the cap. */
+export async function reserveKvGatedMember(
+  target: PoolMember | string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const name = typeof target === "string" ? resolveUpstreamAlias(target) : target.name;
+  const limit = resolveKvMaxQueueDepth();
+  const timeoutMs = resolveKvGateTimeoutMs();
+  const pollMs = resolveKvGatePollMs();
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    const remaining = Math.max(0, deadline - Date.now());
+    await enforceKvMetricsGate(target, { maxQueueDepth: limit, timeoutMs: remaining, pollMs, signal });
+    const depth = computeKvQueueDepth(gaugeCache.get(name), inFlight.get(name) || 0, 0);
+    if (limit <= 0 || depth < limit) {
+      acquirePoolInFlight(name);
+      return;
+    }
+  }
+}
+
+/** Admit a shim upstream request through the KV metrics gate, returning an optional release callback. */
+export const admitShimKvGate = (upstreamName: string, holdsPoolReservation: boolean) =>
+  admitShimKvGateWithReader(kvGateReader, reserveKvGatedMember, releasePoolInFlight, upstreamName, holdsPoolReservation);

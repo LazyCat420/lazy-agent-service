@@ -107,6 +107,7 @@ export const ChatRequestSchema = z
     evalBatchSize: z.number().nullable().optional(),
     forceImageGeneration: z.boolean().nullable().optional(),
     responseFormat: z.unknown().nullable().optional(),
+    responseSchema: z.record(z.string(), z.unknown()).nullable().optional(),
     serviceTier: z.string().nullable().optional(),
     textOnly: z.boolean().nullable().optional(),
     skipConversation: z.boolean().nullable().optional(),

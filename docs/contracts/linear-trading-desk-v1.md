@@ -32,7 +32,7 @@ Replaces split-brain Python harness loops (`platform/lazycat-sdk`, `CrossModelCr
 ## 3-Stage Linear Pipeline (`runLinearDeskPipeline`)
 
 1. **Stage 1 — `research_extractor` (Parallel A/A on `gold-spark` + `dell2`)**
-   - Default `VllmPool` members: `gold-spark,dell2` (`10.0.0.141:8000` and `10.0.0.37:8888`), reuses cached `/v1/models` from `VllmPool` health probes before fallback `GET /v1/models`, respects `VllmShimService.semaphoreFor(member)` concurrency limits (`4` concurrent on `gold-spark` and `dell2`), queue timeout `120000ms`, and `budget_limits.max_duration_ms=600000`.
+   - Default `VllmPool` member: `dell2` (`10.0.0.37:8888`, physical `dellbox1`, canonical alias `dellbox1`), with standalone multi-member operation (`VLLM_SHIM_POOL_MEMBERS=gold-spark,dell2`, where `gold-spark` / `goldspark` defaults to `10.0.0.141:8001`) enabled explicitly. Reuses cached `/v1/models` from `VllmPool` health probes before fallback `GET /v1/models`, respects `VllmShimService.semaphoreFor(member)` concurrency limits (`4` concurrent on `gold-spark` and `dell2`), queue timeout `120000ms`, and `budget_limits.max_duration_ms=600000`.
    - Performed 1-shot cross-box failover on retryable 5xx / network / `QueueTimeoutError` when >= `60000ms` budget remains (`sameBoxFallback` recorded).
    - `x-pool-prefer-member` pins a box per seed (`101` on `gold-spark`, `202` on `dell2`); sibling seed abort cancels the paired call if either seed rejects. `VllmShimService` emits `x-pool-fallback: "1"` whenever delivery falls back to a non-preferred box.
    - Outputs objective facts/catalysts/risks/data_gaps grounded in `fct_...` IDs (no `BUY`/`SELL`/`HOLD`/`AVOID` recommendations).
