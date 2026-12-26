@@ -1,6 +1,4 @@
 import logger from "../../logger.js";
-import { getInstancesByType } from "../../providers/instance-registry.js";
-import type { InstanceEntry } from "../../types/ProviderTypes.js";
 import { handleConversation } from "../../core/chat/ChatGeneration.ts";
 import type { SseEvent } from "../../types/SseTypes.js";
 import {
@@ -9,19 +7,15 @@ import {
   JetsonGateRejectedError,
   type WallgardenPriority,
 } from "./JetsonGate.js";
+import {
+  JETSON_PROVIDER,
+  EXPECTED_JETSON_MODEL,
+  discoverModels,
+  resolveProviderAndModel,
+  type VllmBoxInfo,
+} from "./WallgardenDiscovery.js";
 
-// ── Model Cache ─────────────────────────────────────────────
-interface VllmBoxInfo {
-  id: string;           // e.g. "vllm", "vllm-2"
-  nickname: string;     // e.g. "Jetson", "Gold Spark"
-  url: string;          // e.g. "http://10.0.0.30:8000"
-  model: string | null; // currently loaded model ID
-  status: "online" | "offline";
-}
-
-let modelCache: VllmBoxInfo[] = [];
-let modelCacheTimestamp = 0;
-const MODEL_CACHE_TTL_MS = 60_000;
+export { JETSON_PROVIDER, EXPECTED_JETSON_MODEL, discoverModels, type VllmBoxInfo };
 
 // ── System Prompts ──────────────────────────────────────────
 // Shared across brainstorm/extract so the quality bar can't drift apart.
@@ -355,24 +349,6 @@ export function financeShareOfInterests(interests: unknown): number | null {
 
 // ── Helpers ─────────────────────────────────────────────────
 
-/** Query a single vLLM box for its currently loaded model */
-async function queryVllmBox(url: string): Promise<string | null> {
-  try {
-    const resp = await fetch(`${url}/v1/models`, {
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!resp.ok) return null;
-    const data: any = await resp.json();
-    const models = data?.data;
-    if (Array.isArray(models) && models.length > 0) {
-      return models[0].id || null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 // ── Deterministic broad-topic specificity gate ──────────────
 // Mirrors apps/youtube/youtube-wallgarden/app/app.js isTooBroadTopic(): drops
 // bare format/duration labels ("music video", "110 minute video"), single words
@@ -458,6 +434,8 @@ const TOPIC_ACADEMIC_ALLOWLIST = new Set(
 const TOPIC_SINGLE_CLIP_RE =
   /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream)\s+clips)(?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$)|[([]\s*clip(?:\s+(?:hd|4k|hq))?\s*[)\]](?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-/]+[\s\-/]+vs(?:\.[\s\-/]*|[\s\-/]+)[^\s\-/]+)/i;
 
+const TOPIC_RAW_HANDLE_RE = /(?:^|[\s([{"'“‘])@[\p{L}\p{N}._-]+/u;
+
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
 
@@ -465,10 +443,11 @@ const isAllowlistedAcademicTopic = (norm: string): boolean =>
   TOPIC_ACADEMIC_ALLOWLIST.has(norm) ||
   [...TOPIC_ACADEMIC_ALLOWLIST].some(allowed => norm.endsWith(` ${allowed}`));
 
-/** True when a topic has a banned non-niche shape (single-song, >4 words, academic suffix, or clip/episode). */
+/** True when a topic has a banned non-niche shape (single-song, >4 words, academic suffix, @handle, or clip/episode). */
 export function isRejectedTopicShape(phrase: string): boolean {
   const norm = normalizeTopicPhrase(phrase);
   if (!norm || norm.split(/\s+/).filter(Boolean).length > TOPIC_MAX_WORDS) return true;
+  if (TOPIC_RAW_HANDLE_RE.test(norm)) return true;
   if (TOPIC_SINGLE_SONG_RE.test(norm) || WG_BRACKETED_RELEASE_RE.test(norm) || TOPIC_SINGLE_CLIP_RE.test(norm)) return true;
   return TOPIC_ACADEMIC_SUFFIX_RE.test(norm) && !isAllowlistedAcademicTopic(norm);
 }
@@ -570,76 +549,6 @@ export function extractTopicsFromResponse(data: any): string[] {
 
   logger.warn("[WallgardenService] Could not extract topics from response text");
   return [];
-}
-
-/**
- * Resolve which provider/model to use — ALWAYS the Jetson.
- *
- * Wallgarden is pinned to the Jetson (`vllm`, 10.0.0.30:8000) and deliberately
- * has NO fallback to Gold Spark (`vllm-2`) or to "any online box". Gold Spark
- * is shared with the trading stack; wallgarden's topic churn is background
- * work that must not contend for it. If the Jetson is down, these routes fail
- * loudly — the dashboard already toasts the failure and backs the refill loop
- * off exponentially, which is the correct behaviour for a non-urgent feature.
- *
- * The model id is DISCOVERED from the box's /v1/models rather than hardcoded:
- * this Jetson has been re-provisioned before (it served gemma-4-31B until
- * 2026-08), and prism routes by model NAME — so a stale hardcoded string would
- * silently re-home the job onto whichever box does serve that name.
- * EXPECTED_JETSON_MODEL is an assertion, not the source of truth.
- */
-export const JETSON_PROVIDER = "vllm";
-export const EXPECTED_JETSON_MODEL = "nemotron35";
-
-async function resolveProviderAndModel(
-  preferredModel?: string,
-  preferredProvider?: string,
-  rejectStaleHint = false,
-): Promise<{ model: string; provider: string }> {
-  const boxes = await discoverModels();
-  const jetson = boxes.find(
-    b => b.id === JETSON_PROVIDER && b.status === "online" && b.model
-  );
-
-  if (!jetson || !jetson.model) {
-    const seen = boxes.map(b => `${b.nickname}=${b.status}`).join(", ") || "none";
-    throw new Error(
-      `Jetson (${JETSON_PROVIDER}) is offline or has no model loaded. Wallgarden is ` +
-      `pinned to the Jetson and does not fall back to another box. Discovered: ${seen}`
-    );
-  }
-
-  // A caller-supplied model/provider is only honoured when it names the Jetson.
-  // Browsers persist their last `provider::model` pick in localStorage and send
-  // it on EVERY request; before this pin those saved values were taken verbatim,
-  // so an old tab holding "vllm-2::…" would keep driving Gold Spark no matter
-  // what the server preferred. Server wins.
-  if (
-    (preferredProvider && preferredProvider !== JETSON_PROVIDER) ||
-    (preferredModel && preferredModel !== jetson.model)
-  ) {
-    if (rejectStaleHint) {
-      throw new Error(
-        `Stale Wallgarden model selection ${preferredProvider ?? "?"}::${preferredModel ?? "?"}; ` +
-        `the Jetson currently serves ${JETSON_PROVIDER}::${jetson.model}. Refresh models and retry.`,
-      );
-    }
-    logger.warn(
-      `[WallgardenService] Ignoring client model hint ` +
-      `${preferredProvider ?? "?"}::${preferredModel ?? "?"} — pinned to ` +
-      `${JETSON_PROVIDER}::${jetson.model}`
-    );
-  }
-
-  if (jetson.model !== EXPECTED_JETSON_MODEL) {
-    logger.warn(
-      `[WallgardenService] Jetson is serving "${jetson.model}", expected ` +
-      `"${EXPECTED_JETSON_MODEL}" — the box was re-provisioned. Prompts and ` +
-      `batch sizes are tuned for the expected model.`
-    );
-  }
-
-  return { model: jetson.model, provider: JETSON_PROVIDER };
 }
 
 export interface ChannelRecommendation {
@@ -796,49 +705,6 @@ async function callChat(
 }
 
 // ── Public API ──────────────────────────────────────────────
-
-export async function discoverModels(): Promise<VllmBoxInfo[]> {
-  const now = Date.now();
-  if (modelCache.length > 0 && now - modelCacheTimestamp < MODEL_CACHE_TTL_MS) {
-    return modelCache;
-  }
-
-  const instances = getInstancesByType("vllm");
-  const results: VllmBoxInfo[] = [];
-
-  for (const inst of instances) {
-    const entry = inst as InstanceEntry;
-    const model = await queryVllmBox(entry.baseUrl);
-    results.push({
-      id: entry.id,
-      nickname: entry.nickname || entry.id,
-      url: entry.baseUrl,
-      model,
-      status: model ? "online" : "offline",
-    });
-  }
-
-  // If no instances in registry, try known defaults
-  if (results.length === 0) {
-    const defaults = [
-      { id: "vllm", nickname: "Jetson", url: "http://10.0.0.30:8000" },
-      { id: "vllm-2", nickname: "Gold Spark", url: "http://10.0.0.141:8000" },
-    ];
-    for (const d of defaults) {
-      const model = await queryVllmBox(d.url);
-      results.push({
-        ...d,
-        model,
-        status: model ? "online" : "offline",
-      });
-    }
-  }
-
-  modelCache = results;
-  modelCacheTimestamp = now;
-  logger.info(`[WallgardenService] Discovered ${results.length} vLLM boxes: ${results.map(r => `${r.nickname}=${r.status}${r.model ? ` (${r.model})` : ""}`).join(", ")}`);
-  return results;
-}
 
 // Asking for more than ~25 topics in one call overruns the token budget and the
 // reply gets cut off mid-array. Measured against Gold Spark: 25 topics returns
@@ -1131,6 +997,49 @@ export interface RateResult {
   totalBatches: number;
 }
 
+/** Normalize and cap taste evidence once so FIT eligibility and the prompt cannot diverge. */
+export function normalizeTasteEvidence(taste?: TasteEvidence): {
+  tasteProfile: string;
+  likedTitles: string[];
+  interests: string[];
+} {
+  if (!taste) return { tasteProfile: "", likedTitles: [], interests: [] };
+  const tasteProfile = typeof taste.tasteProfile === "string" ? taste.tasteProfile.trim() : "";
+  const likedTitles = Array.isArray(taste.likedTitles)
+    ? taste.likedTitles
+        .filter((t): t is string => typeof t === "string")
+        .map(t => t.trim())
+        .filter(Boolean)
+        .slice(-15)
+    : [];
+  const interests = Array.isArray(taste.interests)
+    ? taste.interests
+        .filter((t): t is string => typeof t === "string")
+        .map(t => t.trim())
+        .filter(Boolean)
+        .slice(0, 15)
+    : [];
+  return { tasteProfile, likedTitles, interests };
+}
+
+/** True when normalized taste evidence carries at least one non-empty profile, liked title, or interest. */
+export function hasTasteEvidence(taste?: TasteEvidence): boolean {
+  const norm = normalizeTasteEvidence(taste);
+  return Boolean(norm.tasteProfile || norm.likedTitles.length > 0 || norm.interests.length > 0);
+}
+
+function buildTasteEvidenceHeader(
+  taste: ReturnType<typeof normalizeTasteEvidence>,
+): string {
+  if (!taste.tasteProfile && taste.likedTitles.length === 0 && taste.interests.length === 0) return "";
+  return [
+    taste.tasteProfile ? `WHO THEY ARE: ${taste.tasteProfile}` : "",
+    `VIDEOS THEY LIKED: [${taste.likedTitles.join("; ")}]`,
+    `INTERESTS: [${taste.interests.join(", ")}]`,
+    "TOPICS TO RATE: ",
+  ].filter(Boolean).join("\n");
+}
+
 /**
  * Grade topics by domain-anchoring, and — when taste evidence is supplied —
  * by fit for this viewer. Without evidence the prompt and message are
@@ -1144,17 +1053,9 @@ export async function rateTopics(
 ): Promise<RateResult> {
   if (topics.length === 0) return { rated: [], failedBatches: 0, totalBatches: 0 };
   const { model, provider } = await resolveProviderAndModel(modelHint, providerHint);
-  const taste = opts?.taste;
-  const withFit = Boolean(taste);
+  const evidenceHeader = buildTasteEvidenceHeader(normalizeTasteEvidence(opts?.taste));
+  const withFit = Boolean(evidenceHeader);
   const systemPrompt = withFit ? RATE_SYSTEM_PROMPT + RATE_FIT_BLOCK : RATE_SYSTEM_PROMPT;
-  const evidenceHeader = withFit
-    ? [
-        taste?.tasteProfile ? `WHO THEY ARE: ${taste.tasteProfile}` : "",
-        `VIDEOS THEY LIKED: [${(taste?.likedTitles || []).slice(-15).join("; ")}]`,
-        `INTERESTS: [${(taste?.interests || []).slice(0, 15).join(", ")}]`,
-        "TOPICS TO RATE: ",
-      ].filter(Boolean).join("\n")
-    : "";
 
   type Grade = { tier: TopicTier; fit?: TopicFit };
   // null = this batch's LLM call failed (as opposed to rated-but-skipped topics)

@@ -103,4 +103,17 @@ describe("POST /wallgarden/similar likedClusters & promptVariant forwarding", ()
     expect(res.statusCode).toBe(200);
     expect((res.body as Record<string, unknown>)?.promptVariant).toBeNull();
   });
+
+  it("disables fit grading when /similar is called without taste evidence", async () => {
+    const { res, errors } = await invokePost("/similar", {
+      query: "living soil cannabis",
+    });
+
+    expect(errors).toEqual([]);
+    expect(res.statusCode).toBe(200);
+    expect((res.body as Record<string, unknown>)?.rateFit).toBe(false);
+    expect(mockRateTopics).toHaveBeenCalledTimes(1);
+    const rateOpts = mockRateTopics.mock.calls[0][3] as Record<string, unknown>;
+    expect(rateOpts?.taste).toBeUndefined();
+  });
 });

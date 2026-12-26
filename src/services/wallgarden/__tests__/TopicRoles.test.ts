@@ -209,6 +209,37 @@ describe("rateTopics with and without taste", () => {
     expect(rated[0].weight).toBe(UNRATED_WEIGHT);
     expect(rated[0].unrated).toBe(true);
   });
+
+  it("falls back to anchoring-only when taste object has no non-empty evidence", async () => {
+    const { rateTopics } = await loadService();
+    replyFor = () => '{"ratings":[{"t":"no-till cannabis growing","tier":"A"}]}';
+    const { rated } = await rateTopics(
+      ["no-till cannabis growing"],
+      undefined,
+      undefined,
+      { taste: { tasteProfile: "   ", likedTitles: [], interests: [] } },
+    );
+    expect(systemOf(chatBodies[0])).not.toContain("FIT");
+    expect(userOf(chatBodies[0])).not.toContain("TOPICS TO RATE");
+    expect(rated).toHaveLength(1);
+    expect(rated[0]).toMatchObject({ topic: "no-till cannabis growing", tier: "A", weight: 8 });
+  });
+
+  it("strips blank entries before slicing so usable taste evidence outside 15 blanks still reaches FIT", async () => {
+    const { rateTopics } = await loadService();
+    replyFor = () => '{"ratings":[{"t":"raku kiln reduction","tier":"A","fit":"HIGH"}]}';
+    const blanks = Array.from({ length: 15 }, () => "   ");
+    const { rated } = await rateTopics(
+      ["raku kiln reduction"],
+      undefined,
+      undefined,
+      { taste: { likedTitles: ["Building a raku kiln", ...blanks], interests: [...blanks, "ceramics"] } },
+    );
+    expect(systemOf(chatBodies[0])).toContain("FIT");
+    expect(userOf(chatBodies[0])).toContain("Building a raku kiln");
+    expect(userOf(chatBodies[0])).toContain("ceramics");
+    expect(rated[0]).toMatchObject({ topic: "raku kiln reduction", tier: "A", weight: 8, fit: "HIGH" });
+  });
 });
 
 describe("/similar body", () => {

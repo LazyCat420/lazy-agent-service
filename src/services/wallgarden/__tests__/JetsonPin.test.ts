@@ -69,7 +69,7 @@ function installFetchStub() {
   });
 }
 
-/** Fresh module each test — discoverModels holds a 60s in-module cache. */
+/** Fresh module each test — discoverModels holds an in-module discovery cache. */
 async function loadService() {
   vi.resetModules();
   return import("../WallgardenService.js");
@@ -188,5 +188,129 @@ describe("Jetson pin", () => {
     chatState.reply = text;
 
     await expect(recommendChannels({ channels: ["Old Channel"] })).rejects.toThrow(expected);
+  });
+
+  it("does not cache an offline Jetson for 60s and recovers on the next discovery call", async () => {
+    onlineBoxes = { [GOLD_SPARK_URL]: GOLD_SPARK_MODEL };
+    const { discoverModels, JETSON_PROVIDER } = await loadService();
+
+    const first = await discoverModels();
+    expect(first.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+
+    // Jetson comes back immediately; must not remain locked offline for 60s.
+    onlineBoxes = { [JETSON_URL]: JETSON_MODEL, [GOLD_SPARK_URL]: GOLD_SPARK_MODEL };
+    const second = await discoverModels();
+    expect(second.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+      status: "online",
+      model: JETSON_MODEL,
+    });
+  });
+
+  it("preserves a recently-online Jetson across transient 503 and real 5s timeout blips even at 61s", async () => {
+    vi.useFakeTimers();
+    try {
+      const { discoverModels, JETSON_PROVIDER } = await loadService();
+      let mode: "ok" | "503" | "timeout" = "ok";
+      let jetsonProbes = 0;
+      vi.stubGlobal("fetch", async (url: unknown) => {
+        const u = String(url);
+        if (!u.endsWith("/v1/models")) throw new Error(`unexpected fetch: ${u}`);
+        if (u.startsWith(JETSON_URL)) {
+          jetsonProbes += 1;
+          if (mode === "503") return new Response(null, { status: 503 });
+          if (mode === "timeout") {
+            return new Promise<Response>((_resolve, reject) => {
+              setTimeout(() => {
+                const err = new Error("timed out");
+                err.name = "TimeoutError";
+                reject(err);
+              }, 5_000);
+            });
+          }
+          return new Response(JSON.stringify({ data: [{ id: JETSON_MODEL }] }), { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      });
+
+      const initial = await discoverModels();
+      expect(initial.find(b => b.id === JETSON_PROVIDER)?.status).toBe("online");
+      expect(jetsonProbes).toBe(1);
+
+      // Jump straight to 61s (past any 30s/60s cache TTL, still inside 65s grace) and let a real 5s timeout run.
+      vi.advanceTimersByTime(61_000);
+      mode = "timeout";
+      const duringTimeoutP = discoverModels();
+      await vi.advanceTimersByTimeAsync(5_000);
+      const duringTimeout = await duringTimeoutP;
+      expect(jetsonProbes).toBe(2);
+      expect(duringTimeout.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+        status: "online",
+        model: JETSON_MODEL,
+      });
+
+      // Now at 66s (past the 65s grace window), a fresh probe transitions cleanly offline.
+      mode = "503";
+      const afterGrace = await discoverModels();
+      expect(jetsonProbes).toBe(3);
+      expect(afterGrace.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops Jetson offline immediately on non-transient failures even after being online", async () => {
+    vi.useFakeTimers();
+    try {
+      const { discoverModels, JETSON_PROVIDER } = await loadService();
+      const first = await discoverModels();
+      expect(first.find(b => b.id === JETSON_PROVIDER)?.status).toBe("online");
+
+      vi.advanceTimersByTime(31_000);
+      onlineBoxes = { [GOLD_SPARK_URL]: GOLD_SPARK_MODEL }; // throws connection refused
+      const second = await discoverModels();
+      expect(second.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not let an older slow discovery erase a newer successful Jetson probe", async () => {
+    const { discoverModels, JETSON_PROVIDER } = await loadService();
+    let callNum = 0;
+    let releaseFirstGoldSpark!: () => void;
+    vi.stubGlobal("fetch", async (url: unknown) => {
+      const u = String(url);
+      if (!u.endsWith("/v1/models")) throw new Error(`unexpected fetch: ${u}`);
+      if (u.startsWith(JETSON_URL)) {
+        callNum += 1;
+        if (callNum === 1) throw new Error(`connection refused: ${JETSON_URL}`);
+        return new Response(JSON.stringify({ data: [{ id: JETSON_MODEL }] }), { status: 200 });
+      }
+      if (callNum === 1) {
+        await new Promise<void>(resolve => { releaseFirstGoldSpark = resolve; });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const firstP = discoverModels();
+    await Promise.resolve();
+    const second = await discoverModels();
+    expect(second.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+      status: "online",
+      model: JETSON_MODEL,
+    });
+
+    releaseFirstGoldSpark();
+    const firstSettled = await firstP;
+    expect(firstSettled.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+      status: "online",
+      model: JETSON_MODEL,
+    });
+
+    const after = await discoverModels();
+    expect(after.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+      status: "online",
+      model: JETSON_MODEL,
+    });
   });
 });
