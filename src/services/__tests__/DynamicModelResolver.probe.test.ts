@@ -12,6 +12,7 @@ vi.mock("../../providers/index.ts", () => ({
 }));
 
 import { DynamicModelResolver } from "../DynamicModelResolver.ts";
+import { poolProbeTimeoutMs } from "../vllm/VllmPool.ts";
 
 describe("DynamicModelResolver.queryLiveHosts transient probe grace", () => {
   const listModelsMock = vi.fn();
@@ -32,7 +33,7 @@ describe("DynamicModelResolver.queryLiveHosts transient probe grace", () => {
     vi.useRealTimers();
   });
 
-  it("preserves last-known-online host on transient 502 and 503 probe errors within grace window", async () => {
+  it("preserves last-known-online host on transient 502 and 503 probe errors through the 65s grace boundary", async () => {
     listModelsMock.mockResolvedValueOnce({ models: [{ key: "Qwen4-35B-A3B-NVFP4" }] });
     const initial = await DynamicModelResolver.queryLiveHosts(true);
     expect(initial[0].online).toBe(true);
@@ -45,20 +46,45 @@ describe("DynamicModelResolver.queryLiveHosts transient probe grace", () => {
     expect(after502[0].online).toBe(true);
     expect(after502[0].models).toEqual(["Qwen4-35B-A3B-NVFP4"]);
 
-    vi.advanceTimersByTime(6000);
+    // Control assertion just inside the 65000ms grace boundary (64000ms total elapsed)
+    vi.advanceTimersByTime(58000);
     listModelsMock.mockRejectedValueOnce(
       new Error('API error: 503 {"error":"vllm-shim: upstream \\"jetson\\" is unreachable; out of rotation for 29s"}'),
     );
-    const after503 = await DynamicModelResolver.queryLiveHosts(false);
-    expect(after503[0].online).toBe(true);
-    expect(after503[0].models).toEqual(["Qwen4-35B-A3B-NVFP4"]);
+    const insideGrace = await DynamicModelResolver.queryLiveHosts(false);
+    expect(insideGrace[0].online).toBe(true);
+    expect(insideGrace[0].models).toEqual(["Qwen4-35B-A3B-NVFP4"]);
 
-    // Advance past 65s grace window -> transitions cleanly to offline
-    vi.advanceTimersByTime(60000);
+    // Advance past 5s cache TTL AND past the 65000ms boundary -> transitions cleanly to offline
+    vi.advanceTimersByTime(6000);
     listModelsMock.mockRejectedValueOnce(new Error("API error: 503 out of rotation"));
     const expired = await DynamicModelResolver.queryLiveHosts(false);
     expect(expired[0].online).toBe(false);
     expect(expired[0].models).toEqual([]);
+  });
+
+  it("allows slow 6.5s cold-cache discovery+enrichment without hitting the resolver deadline", async () => {
+    listModelsMock.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve({ models: [{ key: "DeepSeek-V4.1-Flash-1214" }] }), 6500)),
+    );
+    const pending = DynamicModelResolver.queryLiveHosts(true);
+    await vi.advanceTimersByTimeAsync(6500);
+    const res = await pending;
+    expect(res[0].online).toBe(true);
+    expect(res[0].models).toEqual(["DeepSeek-V4.1-Flash-1214"]);
+  });
+
+  it("shares 4000ms default pool probe timeout and respects env override", () => {
+    const prev = process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS;
+    try {
+      delete process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS;
+      expect(poolProbeTimeoutMs()).toBe(4000);
+      process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS = "2500";
+      expect(poolProbeTimeoutMs()).toBe(2500);
+    } finally {
+      if (prev === undefined) delete process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS;
+      else process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS = prev;
+    }
   });
 
   it("invalidates immediately on definitive 404 disabled error or force=true refresh", async () => {

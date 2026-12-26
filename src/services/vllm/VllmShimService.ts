@@ -12,6 +12,7 @@ import {
   markPoolMemberDown,
   poolMemberCooldownMs,
   poolMemberDown,
+  poolProbeTimeoutMs,
   poolStats,
   readGauges,
   recordPoolServed,
@@ -1479,8 +1480,7 @@ export class VllmShimService {
   }
 
   private static poolModelsTimeoutMs(): number {
-    const raw = Number(process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS);
-    return Number.isFinite(raw) && raw > 0 ? raw : 4000;
+    return poolProbeTimeoutMs();
   }
 
   private static firstGenerationModelId(items: Record<string, unknown>[]): string | null {

@@ -71,7 +71,7 @@ export class DynamicModelResolver {
   private static probeSeq = 0;
   private static lastPublishedSeq = 0;
   private static readonly PROBE_CACHE_TTL_MS = 5000; // 5 seconds cache
-  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 65000; // covers vllm-shim 30s-60s cooldown & busy probe blips
+  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 65000; // covers VllmShimService UPSTREAM_UNAVAILABLE_COOLDOWN_MS (60s) & VllmPool MEMBER_DOWN_COOLDOWN_MS (30s)
   private static mockStatuses: HostModelStatus[] | null = null;
 
   private static isTransientProbeError(err: unknown): boolean {
@@ -81,7 +81,7 @@ export class DynamicModelResolver {
       }
     }
     const msg = err instanceof Error ? err.message : String(err ?? "");
-    return /API error:\s*(502|503|504)\b/i.test(msg) || /\b(timed?\s*out|aborted due to timeout)\b/i.test(msg);
+    return /API error:\s*(502|503|504)\b/i.test(msg);
   }
 
   /**
@@ -133,7 +133,7 @@ export class DynamicModelResolver {
           const res = await Promise.race([
             provider.listModels(),
             new Promise<any>((_, reject) =>
-              setTimeout(() => reject(timeoutErr), 6000),
+              setTimeout(() => reject(timeoutErr), 8500),
             ),
           ]);
 

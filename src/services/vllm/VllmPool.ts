@@ -295,9 +295,9 @@ export function recordPoolServed(name: string): void {
   served.set(name, (served.get(name) || 0) + 1);
 }
 
-function probeTimeoutMs(): number {
+export function poolProbeTimeoutMs(): number {
   const n = Number(process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? n : 1200;
+  return Number.isFinite(n) && n > 0 ? n : 4000;
 }
 
 function gaugeTimeoutMs(): number {
@@ -375,7 +375,7 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
     let sample: HealthSample;
     try {
       const response = await fetch(`${member.url.replace(/\/$/, "")}/v1/models`, {
-        signal: AbortSignal.timeout(probeTimeoutMs()),
+        signal: AbortSignal.timeout(poolProbeTimeoutMs()),
       });
       if (response.ok) {
         sample = {
