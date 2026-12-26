@@ -90,7 +90,7 @@ export const POOL_MEMBERS: readonly PoolMember[] = buildPoolMembers(
 const MEMBER_DOWN_COOLDOWN_MS = 30_000;
 
 /**
- * Consecutive `/v1/models` failures before a member leaves rotation. One ~1.2 s
+ * Consecutive `/v1/models` failures before a member leaves rotation. One ~4 s
  * timeout (configurable via `VLLM_SHIM_POOL_PROBE_TIMEOUT_MS`) is not evidence of a dead box: with a single strike, a simultaneous
  * blip on both Dells would otherwise produce a 503 storm while both engines
  * are serving. Two strikes are.
@@ -148,7 +148,19 @@ const lastFailureAt = new Map<string, number>();
 const inFlight = new Map<string, number>();
 const served = new Map<string, number>();
 const affinity = new Map<string, { member: string; at: number }>();
+const recentMemberModels = new Map<string, { items: Record<string, unknown>[]; at: number }>();
 let tieBreakCursor = 0;
+
+export function cachePoolMemberModels(name: string, items: Record<string, unknown>[]): void {
+  if (items.length > 0) recentMemberModels.set(name, { items, at: Date.now() });
+}
+
+export function recentPoolMemberModels(name: string, graceMs = 65_000): Record<string, unknown>[] | null {
+  const cached = recentMemberModels.get(name);
+  if (cached && Date.now() - cached.at < graceMs) return cached.items;
+  recentMemberModels.delete(name);
+  return null;
+}
 
 /** Test seam: forget every cached sample, counter and affinity. */
 export function resetPoolState(): void {
@@ -162,6 +174,7 @@ export function resetPoolState(): void {
   inFlight.clear();
   served.clear();
   affinity.clear();
+  recentMemberModels.clear();
   tieBreakCursor = 0;
 }
 
@@ -295,9 +308,9 @@ export function recordPoolServed(name: string): void {
   served.set(name, (served.get(name) || 0) + 1);
 }
 
-function probeTimeoutMs(): number {
+export function poolProbeTimeoutMs(): number {
   const n = Number(process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS);
-  return Number.isFinite(n) && n > 0 ? n : 1200;
+  return Number.isFinite(n) && n > 0 ? n : 4000;
 }
 
 function gaugeTimeoutMs(): number {
@@ -375,7 +388,7 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
     let sample: HealthSample;
     try {
       const response = await fetch(`${member.url.replace(/\/$/, "")}/v1/models`, {
-        signal: AbortSignal.timeout(probeTimeoutMs()),
+        signal: AbortSignal.timeout(poolProbeTimeoutMs()),
       });
       if (response.ok) {
         sample = {
