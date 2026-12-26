@@ -8,8 +8,14 @@ import {
   recordPoolServed,
   releasePoolInFlight,
   selectPoolMember,
+  waitForKvMetricsGate,
   type PoolMember,
 } from "../vllm/VllmPool.ts";
+import {
+  isKvGatedMember,
+  resolveKvGatePollMs,
+  resolveKvGateTimeoutMs,
+} from "../vllm/VllmKvMetricsGate.ts";
 import { QueueTimeoutError, VllmShimService } from "../vllm/VllmShimService.ts";
 
 const SHIM_QUEUE_TIMEOUT_MS = 120_000;
@@ -473,6 +479,13 @@ async function executeCandidateCompletion(opts: {
     idx > 0 ? await resolveCandidateModel(candidate, target.modelsByMember, callSignal) : target.modelId;
 
   const url = `${candidate.url.replace(/\/$/, "")}/v1/chat/completions`;
+  if (isKvGatedMember(candidate)) {
+    await waitForKvMetricsGate(candidate, {
+      timeoutMs: Math.min(semWaitMs, resolveKvGateTimeoutMs()),
+      pollMs: resolveKvGatePollMs(),
+      signal: callSignal,
+    });
+  }
   const sem = VllmShimService.semaphoreFor(candidate.name);
   state.releaseSem = sem ? await acquireSemaphoreWithAbort(sem, semWaitMs, callSignal) : null;
 

@@ -25,7 +25,6 @@ export type EmbeddingPriority = "high" | "low";
 
 interface QueuedEmbedJob {
   run: () => Promise<void>;
-  reject: (error: unknown) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
 }
@@ -61,15 +60,21 @@ function enqueueEmbedJob<T>(
     const lane = priority === "low" ? lowPriorityQueue : highPriorityQueue;
     const job: QueuedEmbedJob = {
       signal,
-      reject,
       run: async () => {
+        let resultPromise: Promise<T> | undefined;
         try {
           throwIfAborted(signal);
-          const resultPromise = task();
+          resultPromise = task();
           const result = signal ? await raceAbort(resultPromise, signal) : await resultPromise;
           resolve(result);
         } catch (error) {
           reject(error);
+        } finally {
+          // Keep the Jetson queue serialized until the in-flight request settles
+          // even if the caller already rejected via signal abort.
+          if (resultPromise) {
+            await resultPromise.catch(() => undefined);
+          }
         }
       },
     };

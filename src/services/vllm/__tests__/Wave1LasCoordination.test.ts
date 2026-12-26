@@ -10,12 +10,19 @@ import { createPoolCoreModel, type AcquiredPoolTarget } from "../../trading/Loca
 import { MODEL_TYPES, PROVIDERS, supportsJsonModeForModel } from "../../../config.ts";
 import { getModelProfile, modelFamilyOf } from "../../../platform/models/ModelProfiles.ts";
 import {
+  acquirePoolInFlight,
   buildPoolMembers,
   checkKvMetricsGate,
   clearPoolCaches,
   extractPreferredMember,
+  markPoolMemberDown,
   parsePoolGauges,
+  poolMemberCooldownMs,
+  poolStats,
+  recordPoolServed,
+  releasePoolInFlight,
   resetPoolState,
+  selectPoolMember,
   waitForKvMetricsGate,
 } from "../VllmPool.ts";
 import { VllmShimService } from "../VllmShimService.ts";
@@ -120,6 +127,43 @@ describe("Wave 1 LAS coordination", () => {
       expect(order).toEqual(["active-job", "live-job"]);
     });
 
+    it("rejects an aborted mid-flight caller immediately while keeping the Jetson queue serialized until fetch settles", async () => {
+      const started: string[] = [];
+      const firstFetch = Promise.withResolvers<Response>();
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+          if (!init?.body) return embedHealth();
+          const body = JSON.parse(String(init.body)) as { input: string[]; dimensions: number };
+          started.push(body.input[0]);
+          if (body.input[0] === "in-flight-job") {
+            // Simulate a server fetch that ignores abort briefly before settling.
+            return firstFetch.promise;
+          }
+          return makeEmbedResponse(body.input, body.dimensions);
+        }),
+      );
+
+      const controller = new AbortController();
+      const job1 = EmbeddingGemma2Client.embedMany(["in-flight-job"], "document", 768, controller.signal, "low");
+      // Wait for job1 to enter fetch.
+      await vi.waitFor(() => expect(started).toEqual(["in-flight-job"]));
+
+      const job2 = EmbeddingGemma2Client.embedMany(["next-job"], "query", 768, undefined, "high");
+      controller.abort(new Error("caller aborted mid-flight"));
+      await expect(job1).rejects.toThrow("caller aborted mid-flight");
+
+      // Next job must NOT start until the in-flight Jetson request settles.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(started).toEqual(["in-flight-job"]);
+
+      firstFetch.resolve(makeEmbedResponse(["in-flight-job"], 768));
+      await job2;
+      expect(started).toEqual(["in-flight-job", "next-job"]);
+    });
+
     it("routes EmbeddingCorpusService re-indexing through the low priority lane", async () => {
       const embedSpy = vi
         .spyOn(EmbeddingGemma2Client, "embedMany")
@@ -206,9 +250,22 @@ describe("Wave 1 LAS coordination", () => {
 
     it("passes response_format through LocalPoolClient.createPoolCoreModel", async () => {
       const sentBodies: Record<string, unknown>[] = [];
+      const target: AcquiredPoolTarget = {
+        member: { name: "dell2", url: "http://10.0.0.37:8888", ip: "10.0.0.37" },
+        modelId: "DeepSeek-V4.1-Flash-1214",
+        sameBoxFallback: false,
+        release: () => {},
+      };
       vi.stubGlobal(
         "fetch",
-        vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/metrics")) {
+            return new Response("vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n", {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+            });
+          }
           sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
           return new Response(
             JSON.stringify({
@@ -219,13 +276,6 @@ describe("Wave 1 LAS coordination", () => {
           );
         }),
       );
-
-      const target: AcquiredPoolTarget = {
-        member: { name: "dell2", url: "http://10.0.0.37:8888", ip: "10.0.0.37" },
-        modelId: "DeepSeek-V4.1-Flash-1214",
-        sameBoxFallback: false,
-        release: () => {},
-      };
       const model = createPoolCoreModel(target, {
         temperature: 0.1,
         responseFormat: {
@@ -338,6 +388,65 @@ describe("Wave 1 LAS coordination", () => {
       expect(settled.allowed).toBe(true);
       expect(settled.queueDepth).toBe(2);
     });
+
+    it("selectPoolMember enforces the KV metrics gate on dell2/10.0.0.37 until /metrics drains", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_800_000_000_000);
+      const prevPoll = process.env.VLLM_POOL_KV_GATE_POLL_MS;
+      const prevTimeout = process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+      process.env.VLLM_POOL_KV_GATE_POLL_MS = "50";
+      process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = "3000";
+
+      let running = 6;
+      let waiting = 3;
+      let metricsScrapes = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.endsWith("/v1/models")) {
+            return new Response(
+              JSON.stringify({ object: "list", data: [{ id: "DeepSeek-V4.1-Flash-1214" }] }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/metrics")) {
+            metricsScrapes += 1;
+            return new Response(
+              `vllm:num_requests_running ${running}\nvllm:num_requests_waiting ${waiting}\n`,
+              { status: 200, headers: { "content-type": "text/plain" } },
+            );
+          }
+          throw new TypeError(`unexpected url ${url}`);
+        }),
+      );
+
+      try {
+        let resolved = false;
+        const selectionPromise = selectPoolMember({ body: {} }).then((sel) => {
+          resolved = true;
+          return sel;
+        });
+
+        await vi.advanceTimersByTimeAsync(200);
+        expect(resolved).toBe(false);
+        expect(metricsScrapes).toBe(1);
+
+        // Drain queue and advance past the 1s gauge TTL so the gate unblocks.
+        running = 2;
+        waiting = 0;
+        await vi.advanceTimersByTimeAsync(1_050);
+        const selection = await selectionPromise;
+        expect(selection.member.name).toBe("dell2");
+        expect(metricsScrapes).toBeGreaterThanOrEqual(2);
+        releasePoolInFlight(selection.member.name);
+      } finally {
+        if (prevPoll === undefined) delete process.env.VLLM_POOL_KV_GATE_POLL_MS;
+        else process.env.VLLM_POOL_KV_GATE_POLL_MS = prevPoll;
+        if (prevTimeout === undefined) delete process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+        else process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = prevTimeout;
+      }
+    });
   });
 
   describe("Inkling profile, gold-spark :8001 reconciliation, and canonical box aliases", () => {
@@ -386,6 +495,18 @@ describe("Wave 1 LAS coordination", () => {
       ]);
       expect(extractPreferredMember({ preferredMember: "dellbox1" })).toBe("dell2");
       expect(extractPreferredMember({ headers: { "x-pool-prefer-member": "dellbox2" } })).toBe("dell1");
+
+      acquirePoolInFlight("dellbox1");
+      recordPoolServed("dellbox1");
+      markPoolMemberDown("dellbox1");
+      expect(poolMemberCooldownMs("dellbox1")).toBeGreaterThan(0);
+      expect(poolMemberCooldownMs("dell2")).toBeGreaterThan(0);
+      const stats = poolStats();
+      const dell2Stats = stats.members.find((m) => m.name === "dell2");
+      expect(dell2Stats?.inFlight).toBe(1);
+      expect(dell2Stats?.served).toBe(1);
+      releasePoolInFlight("dellbox1");
+      expect(poolStats().members.find((m) => m.name === "dell2")?.inFlight).toBe(0);
     });
   });
 });

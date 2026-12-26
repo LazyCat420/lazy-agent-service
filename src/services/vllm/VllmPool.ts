@@ -9,6 +9,10 @@ import {
 import {
   DEFAULT_KV_MAX_QUEUE_DEPTH,
   evaluateKvMetricsGate,
+  isKvGatedMember,
+  resolveKvGatePollMs,
+  resolveKvGateTimeoutMs,
+  resolveKvMaxQueueDepth,
   waitKvMetricsGate,
   type KvMetricsGateStatus,
 } from "./VllmKvMetricsGate.ts";
@@ -262,30 +266,34 @@ export function poolMemberDown(member: PoolMember): boolean {
 
 /** Remaining cooldown in ms for a pool member (0 when active). */
 export function poolMemberCooldownMs(name: string): number {
-  const until = downUntil.get(name) || 0;
+  const until = downUntil.get(resolveUpstreamAlias(name)) || 0;
   return Math.max(0, until - Date.now());
 }
 
 /** Take a member out of rotation after a failed connect (exported for tests). */
 export function markPoolMemberDown(name: string): void {
-  const member = POOL_MEMBERS.find((m) => m.name === name);
+  const normalized = resolveUpstreamAlias(name);
+  const member = POOL_MEMBERS.find((m) => m.name === normalized);
   if (member) markDown(member, "connect failed");
 }
 
 /** Count a request this shim has in flight to a member. */
 export function acquirePoolInFlight(name: string): void {
-  inFlight.set(name, (inFlight.get(name) || 0) + 1);
+  const normalized = resolveUpstreamAlias(name);
+  inFlight.set(normalized, (inFlight.get(normalized) || 0) + 1);
 }
 
 /** Drop one in-flight count; a no-op at zero so a double release cannot go negative. */
 export function releasePoolInFlight(name: string): void {
-  const current = inFlight.get(name) || 0;
-  if (current > 0) inFlight.set(name, current - 1);
+  const normalized = resolveUpstreamAlias(name);
+  const current = inFlight.get(normalized) || 0;
+  if (current > 0) inFlight.set(normalized, current - 1);
 }
 
 /** Attribute one delivered response to the member that served it. */
 export function recordPoolServed(name: string): void {
-  served.set(name, (served.get(name) || 0) + 1);
+  const normalized = resolveUpstreamAlias(name);
+  served.set(normalized, (served.get(normalized) || 0) + 1);
 }
 
 export function poolProbeTimeoutMs(): number {
@@ -393,15 +401,7 @@ async function probeHealth(member: PoolMember): Promise<HealthSample> {
   return promise;
 }
 
-/**
- * Derive the session key that pins a request to its previous box.
- *
- * Order: OpenAI `user` field, `x-session-id` header, then a hash of the first
- * system + user message prefix (callers that send neither still get affinity
- * for the same conversation prefix). Returns null when nothing identifies the
- * session — those requests are pure least-loaded.
- */
-/** Shape the pool reads off a request: the parsed body and the raw headers. */
+/** Derive session affinity key: `user`, `x-session-id`, or first system+user prefix hash. */
 export interface PoolRequestShape {
   body?: Record<string, unknown> | undefined;
   headers?: Record<string, unknown> | undefined;
@@ -514,14 +514,9 @@ function choosePoolCandidate(
 }
 
 /**
- * Pick the member for one request.
- *
- * Only members that pass the two-strike liveness probe are candidates; when
- * every member is out of rotation the least recently failed one is returned
- * anyway, so a simultaneous probe blip never turns into a 503 storm. The
- * chosen member's in-flight count is incremented here (at selection time) so
- * a burst spreads before the gauges catch up; the caller MUST release it via
- * `releasePoolInFlight`.
+ * Pick the member for one request from live candidates; falls back to the
+ * least recently failed member if all are out of rotation. Increments the
+ * chosen member's in-flight count (caller MUST call `releasePoolInFlight`).
  */
 async function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return await promise;
@@ -656,6 +651,22 @@ export async function selectPoolMember(req: PoolRequestShape): Promise<PoolSelec
   if (candidates.length === 0) candidates = [...live];
 
   const { chosen, sameBoxFallback } = choosePoolCandidate(candidates, loads, sessionKey, preferred);
+  const kvLimit = resolveKvMaxQueueDepth();
+  const chosenIdx = POOL_MEMBERS.indexOf(chosen);
+  const chosenGauge = chosenIdx >= 0 ? gauges[chosenIdx] : undefined;
+  if (
+    kvLimit > 0 &&
+    isKvGatedMember(chosen) &&
+    chosenGauge &&
+    chosenGauge.running + chosenGauge.waiting >= kvLimit
+  ) {
+    await waitForKvMetricsGate(chosen, {
+      maxQueueDepth: kvLimit,
+      timeoutMs: resolveKvGateTimeoutMs(),
+      pollMs: resolveKvGatePollMs(),
+      signal: req.signal,
+    });
+  }
   acquirePoolInFlight(chosen.name);
   if (sessionKey) rememberAffinity(sessionKey, chosen.name);
   const ordered = [chosen, ...candidates.filter((m) => m.name !== chosen.name)];
