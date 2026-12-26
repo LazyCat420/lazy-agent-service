@@ -10,6 +10,7 @@
 //   4. the line never changes the response or the prompt inputs.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import router from "../WallgardenRoutes.ts";
+import { invokeWallgardenPost } from "./wallgardenRouteHarness.ts";
 import logger from "../../logger.ts";
 import { financeShareOfInterests } from "../../services/wallgarden/WallgardenService.ts";
 import type * as WallgardenService from "../../services/wallgarden/WallgardenService.ts";
@@ -32,55 +33,8 @@ vi.mock("../../services/wallgarden/WallgardenService.ts", async (importOriginal)
   };
 });
 
-interface RouteLayer {
-  route?: {
-    path?: string;
-    methods: Record<string, boolean>;
-    stack: Array<{ handle: (req: unknown, res: unknown, next: unknown) => Promise<unknown> }>;
-  };
-}
-
-interface FakeRes {
-  statusCode: number;
-  body: unknown;
-  status(code: number): FakeRes;
-  json(payload: unknown): void;
-}
-
-const handlerFor = (target: unknown, method: string, path: string) => {
-  // Express's Router.stack is internal and untyped in @types/express.
-  const routerWithStack = target as unknown as { stack: RouteLayer[] };
-  const layers = routerWithStack.stack;
-  const layer = layers.find(
-    (entry) => entry.route?.path === path && entry.route.methods[method],
-  );
-  if (!layer?.route) throw new Error(`${method} ${path} is not registered`);
-  return layer.route.stack.at(-1)!.handle;
-};
-
-function fakeRes(): FakeRes {
-  const res: FakeRes = {
-    statusCode: 200,
-    body: undefined,
-    status(code: number) {
-      res.statusCode = code;
-      return res;
-    },
-    json(payload: unknown) {
-      res.body = payload;
-    },
-  };
-  return res;
-}
-
-const invokeBrainstorm = async (body: Record<string, unknown>) => {
-  const res = fakeRes();
-  const errors: unknown[] = [];
-  await handlerFor(router, "post", "/brainstorm")({ body, params: {}, query: {} }, res, (e: unknown) =>
-    errors.push(e),
-  );
-  return { res, errors };
-};
+const invokeBrainstorm = (body: Record<string, unknown>) =>
+  invokeWallgardenPost(router, "/brainstorm", body);
 
 /** Parse the JSON tail of the one /brainstorm telemetry line. */
 function telemetryLine(): Record<string, unknown> {

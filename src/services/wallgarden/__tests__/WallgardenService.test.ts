@@ -7,7 +7,11 @@ import {
   validateChannelTitle,
   aggregateChannelVerdict,
   isTooBroadTopic,
+  isRejectedTopicShape,
   filterSpecificTopics,
+  sanitizeExistingTopics,
+  buildExtractUserMessage,
+  buildSimilarUserMessage,
 } from "../WallgardenService.js";
 
 // Captured verbatim from Gold Spark (gemma-4-26B) when asked for 100 topics.
@@ -373,6 +377,260 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "70's music videos",
       "raku kiln reduction",
     ]);
+  });
+
+  it("rejects single-song / channel-official shapes while allowing era-anchored plural music videos", () => {
+    const rejected = [
+      "prince official",
+      "daft punk official audio",
+      "radiohead official video",
+      "nirvana official music video",
+      "song lyric video",
+      "prince lyrics video",
+      "adele hello lyrics",
+      "adele hello lyric",
+      "adele hello (lyrics)",
+      "adele hello lyrics hd",
+      "guitar solo track",
+      "miles davis jazz standard",
+      "prince music video",
+      "stadium rock anthem",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    expect(filterSpecificTopics([
+      ...rejected,
+      "70s music videos",
+      "90s music videos",
+      "music video editing",
+    ])).toEqual([
+      "70s music videos",
+      "90s music videos",
+      "music video editing",
+    ]);
+  });
+
+  it("rejects phrases with more than 4 words", () => {
+    expect(isRejectedTopicShape("vulkan tracy how to make custom shaders")).toBe(true);
+    expect(isRejectedTopicShape("how to build wood fired kiln")).toBe(true);
+    expect(filterSpecificTopics([
+      "vulkan tracy how to make custom shaders",
+      "real-time graphics rendering",
+      "japanese fusion jazz 1980",
+      "no-till cannabis grow",
+    ])).toEqual([
+      "real-time graphics rendering",
+      "japanese fusion jazz 1980",
+      "no-till cannabis grow",
+    ]);
+  });
+
+  it("rejects banned academic suffixes except explicit established YouTube niches", () => {
+    const rejected = [
+      "terpene volatile analysis",
+      "material degradation studies",
+      "botanical preservation methods",
+      "advanced dehydration techniques",
+      "recovery protocols",
+      "design principles",
+      "research methodology",
+      "hardware instrumentation",
+      "project management",
+      "literary criticism theory",
+      "political commentary",
+      "celebrity interviews",
+      "mycelium substrate optimization",
+      "product development",
+      "quality control",
+      "thermal processing science",
+      "validation systems",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+
+    const allowlisted = [
+      "finite element analysis",
+      "technical analysis",
+      "game development",
+      "web development",
+      "software development",
+      "music theory",
+      "color theory",
+      "state management",
+      "film analysis",
+      "ceramic glaze science",
+      "computer science",
+      "data science",
+      "operating systems",
+      "distributed systems",
+      "embedded systems",
+      "motion control",
+      "indie game development",
+      "jazz music theory",
+      "diy motion control",
+    ];
+    expect(filterSpecificTopics(allowlisted)).toEqual(allowlisted);
+  });
+
+  it("rejects single-clip, mashup, and episode shapes while keeping valid niches", () => {
+    const rejected = [
+      "office bloopers",
+      "beatles alternate takes",
+      "quake source code comments",
+      "beatles queen mashup",
+      "beatles queen mash-up",
+      "adele metallica mashup",
+      "rust vs go",
+      "rust vs. go",
+      "pixar vs dreamworks",
+      "build part 2",
+      "seinfeld part #2",
+      "podcast episode 14",
+      "seinfeld episode #12",
+      "seinfeld ep 12",
+      "seinfeld s02e05",
+      "one piece s01e100",
+      "seinfeld pilot clip",
+      "short form comedy",
+      "twitch streamer clips",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+
+    const valid = [
+      "living soil cannabis",
+      "real-time graphics rendering",
+      "70s music videos",
+      "90s music videos",
+      "music video editing",
+      "vs code extensions",
+      "raku kiln reduction",
+      "japanese fusion jazz 1980",
+      "raised bed gardening",
+      "no-till cannabis grow",
+    ];
+    expect(filterSpecificTopics([...rejected, ...valid])).toEqual(valid);
+  });
+
+  it("rejects bracketed/quality-suffixed song & clip markers and punctuated matchups", () => {
+    const rejected = [
+      "hello (music video)",
+      "adele hello (audio)",
+      "prince music video hd",
+      "rust-vs-go",
+      "rust vs.go",
+      "seinfeld pilot clip hd",
+      "seinfeld best clips",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "music video editing",
+      "70s music videos",
+      "90s music videos",
+      "vs code extensions",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
+
+  it("handles non-Latin matchups, bracketed release/quality markers, and preserves valid plural clips", () => {
+    const rejected = [
+      "c++ vs rust",
+      "日本 vs 韓国",
+      "seinfeld clip (hd)",
+      "hello (music video hd)",
+      "hello (visualizer)",
+      "adele hello [video]",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "vintage hair clips",
+      "90s skate clips",
+      "70s jazz full album",
+      "vs code extensions",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
+
+  it("rejects bracketed clip suffixes while preserving era/genre movie clips", () => {
+    const rejected = [
+      "seinfeld pilot (clip)",
+      "seinfeld [clip] hd",
+      "seinfeld (clip) [hd]",
+      "movie clips",
+      "tv clips",
+    ];
+    for (const p of rejected.slice(0, 3)) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "90s horror movie clips",
+      "70s kung-fu movie clips",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
+});
+
+describe("extractVideoTopics canonicalization helpers", () => {
+  it("sanitizes, deduplicates, and caps existingTopics at 60", () => {
+    const raw = [
+      "  living soil cannabis  ",
+      "",
+      "   ",
+      "Living Soil Cannabis",
+      ...Array.from({ length: 70 }, (_, i) => `niche topic ${i}`),
+    ];
+    const clean = sanitizeExistingTopics(raw);
+    expect(clean).toHaveLength(60);
+    expect(clean[0]).toBe("living soil cannabis");
+    expect(clean[1]).toBe("niche topic 0");
+    expect(sanitizeExistingTopics(undefined)).toEqual([]);
+  });
+
+  it("includes existing niche topics verbatim block in buildExtractUserMessage only when non-empty", () => {
+    const videos = [{ id: "v1", title: "No-Till Living Soil Bed", channel: "Grower" }];
+    const withoutExisting = buildExtractUserMessage(videos);
+    expect(withoutExisting).not.toContain("Existing niche topics");
+
+    const withExisting = buildExtractUserMessage(videos, ["living soil cannabis", "raku kiln reduction"]);
+    expect(withExisting).toContain(
+      "Existing niche topics (REUSE one of these verbatim whenever it accurately fits the video's niche instead of coining a synonym): [living soil cannabis, raku kiln reduction]",
+    );
+  });
+});
+
+describe("buildSimilarUserMessage", () => {
+  it("includes compact taste cluster names when likedClusters are provided", () => {
+    const msg = buildSimilarUserMessage({
+      query: "living soil cannabis",
+      interests: ["raised bed gardening"],
+      disliked: [],
+      recentUsed: [],
+      burnedQueries: [],
+      likedClusters: [
+        { name: "organic horticulture", videos: ["v1"] },
+        { name: "  ceramics & kilns  ", videos: ["v2"] },
+        { videos: ["nameless"] },
+      ],
+    });
+    expect(msg).toContain("Taste clusters: [organic horticulture, ceramics & kilns]");
+  });
+
+  it("omits Taste clusters line when likedClusters is absent or has no names", () => {
+    const msg = buildSimilarUserMessage({
+      query: "living soil cannabis",
+      interests: ["raised bed gardening"],
+      disliked: [],
+      recentUsed: [],
+      burnedQueries: [],
+    });
+    expect(msg).not.toContain("Taste clusters:");
   });
 });
 
