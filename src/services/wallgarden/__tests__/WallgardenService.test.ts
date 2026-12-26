@@ -388,6 +388,9 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "song lyric video",
       "prince lyrics video",
       "adele hello lyrics",
+      "adele hello lyric",
+      "adele hello (lyrics)",
+      "adele hello lyrics hd",
       "guitar solo track",
       "miles davis jazz standard",
       "prince music video",
@@ -396,9 +399,15 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     for (const p of rejected) {
       expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
     }
-    expect(filterSpecificTopics(["prince official", "70s music videos", "90s music videos", "prince music video"])).toEqual([
+    expect(filterSpecificTopics([
+      ...rejected,
       "70s music videos",
       "90s music videos",
+      "music video editing",
+    ])).toEqual([
+      "70s music videos",
+      "90s music videos",
+      "music video editing",
     ]);
   });
 
@@ -471,14 +480,19 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "beatles alternate takes",
       "quake source code comments",
       "beatles queen mashup",
+      "beatles queen mash-up",
       "adele metallica mashup",
       "rust vs go",
       "rust vs. go",
+      "pixar vs dreamworks",
       "build part 2",
+      "seinfeld part #2",
       "podcast episode 14",
       "seinfeld episode #12",
       "seinfeld ep 12",
       "seinfeld s02e05",
+      "one piece s01e100",
+      "seinfeld pilot clip",
       "short form comedy",
       "twitch streamer clips",
     ];
@@ -490,6 +504,9 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "living soil cannabis",
       "real-time graphics rendering",
       "70s music videos",
+      "90s music videos",
+      "music video editing",
+      "vs code extensions",
       "raku kiln reduction",
       "japanese fusion jazz 1980",
       "raised bed gardening",
