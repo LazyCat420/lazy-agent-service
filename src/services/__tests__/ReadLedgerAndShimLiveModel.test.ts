@@ -11,6 +11,7 @@ import {
   isReadOnlyTool,
 } from "../LocalToolRouter.ts";
 import { VllmShimService } from "../vllm/VllmShimService.ts";
+import { resetPoolState } from "../vllm/VllmPool.ts";
 
 function createMockExpressResponse() {
   const headers: Record<string, string> = {};
@@ -57,9 +58,18 @@ function createMockExpressResponse() {
   });
 }
 
+function metricsOk(): Response {
+  return new Response("tensorfold:requests_running 0\ntensorfold:requests_waiting 0\n", {
+    status: 200,
+    headers: { "Content-Type": "text/plain" },
+  });
+}
+
 afterEach(() => {
   VllmShimService.clearActiveModels();
+  resetPoolState();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 describe("LocalToolRouter T2: read_ledger_entry read-only classification", () => {
@@ -146,26 +156,33 @@ describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 4
     const ssePayload =
       'data: {"id":"cmpl-sse","model":"Qwen3-Coder-Live","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n' +
       "data: [DONE]\n\n";
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({ error: { message: "The model `qwen-old` does not exist." } }),
-          { status: 404, headers: { "Content-Type": "application/json" } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
+    let chatAttempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // dell2 is the KV-gated head member: the shim scrapes /metrics before
+      // the upstream POST, so dispatch by URL instead of a blind call sequence.
+      if (url.endsWith("/metrics")) return metricsOk();
+      if (url.endsWith("/v1/models")) {
+        return new Response(
           JSON.stringify({ data: [{ id: "Qwen3-Coder-Live" }] }),
           { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(ssePayload, {
+        );
+      }
+      if (url.endsWith("/v1/chat/completions")) {
+        chatAttempts += 1;
+        if (chatAttempts === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: "The model `qwen-old` does not exist." } }),
+            { status: 404, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(ssePayload, {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },
-        }),
-      );
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const res = createMockExpressResponse();
@@ -180,25 +197,31 @@ describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 4
     );
 
     expect(res.statusCode).toBe(200);
+    expect(chatAttempts).toBe(2);
     expect(res.headers["x-vllm-shim-live-model"]).toBe("Qwen3-Coder-Live");
     expect(res.flushedHeadersSnapshot?.["x-vllm-shim-live-model"]).toBe("Qwen3-Coder-Live");
     expect(res.output).toContain("Qwen3-Coder-Live");
   });
 
   it("does not set X-Vllm-Shim-Live-Model when no 404 auto-heal occurred", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValueOnce(
-        new Response(
+    let chatAttempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/metrics")) return metricsOk();
+      if (url.endsWith("/v1/chat/completions")) {
+        chatAttempts += 1;
+        return new Response(
           JSON.stringify({
             id: "chatcmpl-normal",
             model: "Qwen3-Coder-Live",
             choices: [{ index: 0, message: { role: "assistant", content: "steady" }, finish_reason: "stop" }],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      ),
-    );
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const res = createMockExpressResponse();
     await VllmShimService.handle(
@@ -212,6 +235,7 @@ describe("VllmShimService S-10: X-Vllm-Shim-Live-Model & JSON model rewrite on 4
     );
 
     expect(res.statusCode).toBe(200);
+    expect(chatAttempts).toBe(1);
     expect(res.headers["x-vllm-shim-live-model"]).toBeUndefined();
     expect(JSON.parse(res.output).model).toBe("Qwen3-Coder-Live");
   });
