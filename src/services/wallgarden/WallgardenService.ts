@@ -66,17 +66,17 @@ HARD RULES:
 - Output format: ONLY the raw JSON object {"topics": ["topic one", "topic two", ...]}. No markdown, no commentary, no explanations.`;
 
 const EXTRACT_SYSTEM_PROMPT = `/no_think
-You label videos a user LIKED on YouTube. For each video you receive an id, its title, and its channel. Name 1-3 specific niche topics the video actually belongs to — the YouTube subculture, scene, or format a fan would type into search to find more videos exactly like it.
+You label videos a user LIKED on YouTube. For each video you receive an id, its title, and its channel. Name 1-3 reusable YouTube community/niche queries the video actually belongs to — the subculture, scene, or format a fan would type into search to return >=20 distinct videos like it.
 
-This is extraction, not brainstorming: name what IS there, grounded in the title. Use the channel name as context for inferring the niche, never as a topic itself.
+This is extraction, not brainstorming: name what IS there, grounded in the title. Use the channel name as context for inferring the niche, never as a topic itself. When existing niche topics are supplied, REUSE one verbatim whenever it accurately fits the video's niche instead of coining a synonym.
 Duration and age are context: a 40-minute video is a process/long-form scene, a 3-minute one is a clip format; name the format when it is the point.
 
 ${ANCHOR_TEST_BLOCK}
 
 HARD RULES:
-- NEVER emit: individual people, character names, episode titles, or channel names.
+- NEVER emit: individual people, character names, single song titles, "<artist> official", product model reviews, single episode/clip jokes, episode titles, channel names, or academic-suffix abstractions.
 - NEVER emit single generic words or bare umbrella categories/formats ("music", "music video", "pop music", "gaming", "gardening", "podcast interview", "110 minute video") — pair with an era, region, subgenre, or process ("70s music videos", "1988 japanese city pop").
-- Every topic: lowercase, 2-4 words (category + subcategory/era/qualifier), and must work as a real YouTube search query.
+- Every topic: lowercase, 2-4 words (category + subcategory/era/qualifier), and must work as a real YouTube search query returning >=20 distinct videos.
 - Emit topics for EVERY video you are given, keyed by its id.
 - Output format: ONLY the raw JSON object {"extractions":[{"id":"<video id>","topics":["topic one","topic two"]}]}. No markdown, no commentary.`;
 
@@ -318,22 +318,15 @@ export function buildDomainFocusBlock(focus: unknown, seedDomains?: unknown): st
 // "finance" to report how finance-heavy the incoming interests are; the
 // lexicon is mirrored here for MEASUREMENT ONLY — no prompt, gate or response
 // shape reads it.
-export const FINANCE_LEXICON: readonly string[] = [
-  "equities", "equity market", "stocks", "stock market", "stock picks",
-  "earnings", "dividends", "valuation", "etf", "etfs", "etf flows",
-  "index fund", "mutual fund", "investment portfolio", "stock portfolio",
-  "macro", "macroeconomics", "inflation", "cpi", "fomc",
-  "federal reserve", "rate cut", "rate cuts", "rate hike", "rate hikes",
-  "interest rate", "interest rates", "bond market", "treasury bond",
-  "treasury yields", "bond yields", "commodities", "commodity market", "crude oil",
-  "oil price", "oil futures", "gold price", "silver price",
-  "natural gas", "opec", "personal finance", "budgeting", "retirement",
-  "401k", "roth ira", "mortgage", "crypto", "cryptocurrency", "bitcoin",
-  "ethereum", "altcoin", "defi", "blockchain", "day trading",
-  "stock trading", "options trading", "forex", "investing",
-  "investment", "finance", "financial", "economy", "gdp", "recession",
-  "hedge fund", "private equity", "venture capital", "ipo", "short selling",
-];
+export const FINANCE_LEXICON: readonly string[] = (
+  "equities|equity market|stocks|stock market|stock picks|earnings|dividends|valuation|etf|etfs|etf flows|" +
+  "index fund|mutual fund|investment portfolio|stock portfolio|macro|macroeconomics|inflation|cpi|fomc|" +
+  "federal reserve|rate cut|rate cuts|rate hike|rate hikes|interest rate|interest rates|bond market|treasury bond|" +
+  "treasury yields|bond yields|commodities|commodity market|crude oil|oil price|oil futures|gold price|silver price|" +
+  "natural gas|opec|personal finance|budgeting|retirement|401k|roth ira|mortgage|crypto|cryptocurrency|bitcoin|" +
+  "ethereum|altcoin|defi|blockchain|day trading|stock trading|options trading|forex|investing|" +
+  "investment|finance|financial|economy|gdp|recession|hedge fund|private equity|venture capital|ipo|short selling"
+).split("|");
 
 let _financeLexiconRe: RegExp | null = null;
 
@@ -387,99 +380,94 @@ async function queryVllmBox(url: string): Promise<string | null> {
 // "comedy performance") while keeping specific terms, era-paired media
 // ("70's music videos"), and 2+ paired domain families ("ambient techno",
 // "jazz piano playlist").
-const BROAD_FORMAT_WORDS = new Set([
-  "video", "videos", "music", "audio", "song", "songs", "track", "tracks",
-  "album", "albums", "mix", "mixes", "playlist", "playlists", "beat", "beats",
-  "remix", "remixes", "official", "visualizer", "live", "full", "hd", "4k",
-  "clip", "clips", "short", "shorts", "reel", "reels", "highlight", "highlights",
-  "compilation", "compilations", "content", "media", "channel", "youtube",
-  "podcast", "podcasts", "interview", "interviews", "vlog", "vlogs",
-  "stream", "streamer", "streaming", "commentary", "reaction", "reactions",
-  "review", "reviews", "tutorial", "tutorials", "guide", "guides", "tips",
-  "tricks", "hacks", "ideas", "basics", "101", "overview", "intro", "introduction",
-  "explained", "documentary", "documentaries", "film", "films", "movie", "movies",
-  "show", "shows", "series", "television", "tv", "episode", "episodes",
-  "special", "specials", "routine", "performance", "performances", "release",
-  "roundup", "coverage", "story", "stories", "news", "update", "updates",
-  "challenge", "viral", "trending", "exclusive", "anthem", "exposed",
-  "minute", "minutes", "hour", "hours", "second", "seconds", "duration",
-  "length", "extended", "long", "form", "feature", "part", "parts", "solo",
-  "discography", "record", "records", "soundtrack", "soundtracks", "theme",
-  "cover", "session", "sessions", "recording", "recordings", "demo",
-]);
-const BROAD_ERA_MEDIA_WORDS = new Set([
-  "music", "video", "videos", "film", "films", "movie", "movies",
-  "tv", "television", "song", "songs", "album", "albums", "audio", "mix", "soundtrack",
-]);
-const BROAD_GENERIC_MODS = new Set([
-  "the", "a", "an", "of", "in", "for", "with", "and", "or", "to", "on", "at", "by", "from",
-  "best", "top", "new", "old", "good", "great", "big", "small", "high", "low",
-  "modern", "classic", "real", "true", "local", "global", "world",
-  "general", "basic", "advanced", "simple", "easy", "quick", "fast", "slow", "deep",
-  "how", "why", "what", "diy", "home", "daily", "weekly", "popular", "famous",
-  "experimental", "instrumental", "indie", "alternative", "mainstream",
-  "digital", "online", "social", "public", "free", "open", "personal", "pro",
-  "techniques", "technique", "methods", "method", "skills", "skill", "style", "styles",
-  "design", "designs", "making", "make", "build", "building", "creation", "development",
-  "engineering", "science", "theory", "history", "culture", "art", "arts", "craft",
-  "industry", "market", "business", "analysis", "research", "study", "studies",
-  "management", "systems", "system", "principles", "fundamentals", "essentials",
-  "optimization", "optimizing", "processing", "maintenance", "solutions", "solution",
-  "strategy", "strategies", "patterns", "profile", "profiles", "lifestyle", "living",
-  "aesthetic", "vibes", "mood", "focus", "relaxing", "chill", "funny", "weird", "crazy",
-  "celebrity", "star", "random", "misc", "stuff", "things", "level", "stage",
-  "experience", "truth", "impact", "ratio", "comparison", "mishap", "accident",
-  "varieties", "variety", "types", "kinds", "way", "ways", "future", "past", "early",
-  "sustainable", "eco", "friendly", "minimalist", "outdoor", "indoor", "natural", "fine",
-]);
-const BROAD_UMBRELLA_FAMILY = new Map<string, string>([
-  ["pop", "pop"], ["rock", "rock"], ["rap", "hiphop"], ["hip", "hiphop"], ["hop", "hiphop"],
-  ["jazz", "jazz"], ["blues", "blues"], ["metal", "metal"], ["punk", "punk"], ["folk", "folk"],
-  ["country", "country"], ["soul", "soul"], ["funk", "funk"], ["disco", "disco"],
-  ["techno", "techno"], ["house", "house"], ["trance", "trance"], ["ambient", "ambient"],
-  ["trap", "trap"], ["electronic", "electronic"], ["edm", "electronic"], ["dance", "electronic"],
-  ["classical", "classical"], ["reggae", "reggae"], ["club", "club"],
-  ["comedy", "comedy"], ["standup", "comedy"], ["stand", "comedy"], ["up", "comedy"],
-  ["skit", "comedy"], ["humor", "comedy"], ["satire", "comedy"],
-  ["drama", "drama"], ["horror", "horror"], ["action", "action"], ["fantasy", "fantasy"],
-  ["anime", "anime"], ["animation", "animation"], ["cartoon", "animation"],
-  ["gaming", "gaming"], ["game", "gaming"], ["games", "gaming"], ["esports", "gaming"], ["hero", "gaming"],
-  ["tech", "tech"], ["technology", "tech"], ["software", "software"], ["hardware", "hardware"],
-  ["computer", "tech"], ["computers", "tech"], ["computing", "tech"],
-  ["programming", "software"], ["coding", "software"], ["code", "software"], ["developer", "software"],
-  ["ai", "ai"], ["web", "web"], ["app", "software"], ["data", "data"],
-  ["gardening", "gardening"], ["garden", "gardening"], ["plants", "plants"], ["plant", "plants"],
-  ["cooking", "cooking"], ["cook", "cooking"], ["food", "food"], ["baking", "baking"],
-  ["dining", "food"], ["snack", "food"], ["snacks", "food"], ["drink", "drink"], ["drinks", "drink"],
-  ["coffee", "coffee"], ["tea", "tea"], ["kitchen", "cooking"], ["recipe", "cooking"], ["recipes", "cooking"],
-  ["fitness", "fitness"], ["workout", "fitness"], ["health", "health"], ["wellness", "health"],
-  ["sports", "sports"], ["sport", "sports"], ["fishing", "fishing"], ["hunting", "hunting"], ["camping", "camping"],
-  ["travel", "travel"], ["fashion", "fashion"], ["beauty", "beauty"], ["makeup", "beauty"],
-  ["shopping", "shopping"], ["cars", "cars"], ["car", "cars"], ["auto", "cars"], ["automotive", "cars"],
-  ["finance", "finance"], ["investing", "finance"], ["money", "finance"], ["economy", "finance"],
-  ["stocks", "finance"], ["stock", "finance"], ["crypto", "crypto"], ["consumer", "finance"],
-  ["politics", "politics"], ["political", "politics"], ["law", "law"], ["crime", "crime"],
-  ["police", "police"], ["military", "military"], ["war", "war"],
-  ["education", "education"], ["learning", "education"], ["math", "math"], ["physics", "physics"],
-  ["chemistry", "chemistry"], ["biology", "biology"], ["nature", "nature"], ["animals", "animals"], ["space", "space"],
-  ["photography", "photography"], ["writing", "writing"], ["reading", "reading"], ["books", "books"],
-  ["painting", "painting"], ["drawing", "drawing"], ["pottery", "pottery"], ["woodworking", "woodworking"],
-  ["electronics", "electronics"], ["mechanics", "mechanics"], ["architecture", "architecture"],
-  ["aerospace", "aerospace"], ["farm", "farm"], ["equipment", "equipment"],
-  ["entertainment", "entertainment"], ["scam", "scam"], ["vinyl", "vinyl"],
-  ["grilling", "cooking"], ["bread", "bread"], ["meat", "meat"], ["spice", "spice"],
-]);
-const BROAD_ERA_FAMILIES = new Set([
-  "pop", "rock", "hiphop", "jazz", "blues", "metal", "punk", "folk",
-  "country", "soul", "funk", "disco", "techno", "house", "trance", "ambient",
-  "trap", "electronic", "classical", "reggae", "club", "comedy", "drama",
-  "horror", "action", "fantasy", "anime", "animation", "gaming", "fashion", "cars",
-]);
+const wordSet = (words: string) => new Set(words.trim().split(/\s+/));
+const BROAD_FORMAT_WORDS = wordSet(
+  "video videos music audio song songs track tracks album albums mix mixes playlist playlists beat beats " +
+  "remix remixes official visualizer live full hd 4k clip clips short shorts reel reels highlight highlights " +
+  "compilation compilations content media channel youtube podcast podcasts interview interviews vlog vlogs " +
+  "stream streamer streaming commentary reaction reactions review reviews tutorial tutorials guide guides tips " +
+  "tricks hacks ideas basics 101 overview intro introduction explained documentary documentaries film films movie movies " +
+  "show shows series television tv episode episodes special specials routine performance performances release " +
+  "roundup coverage story stories news update updates challenge viral trending exclusive anthem exposed " +
+  "minute minutes hour hours second seconds duration length extended long form feature part parts solo " +
+  "discography record records soundtrack soundtracks theme cover session sessions recording recordings demo",
+);
+const BROAD_ERA_MEDIA_WORDS = wordSet(
+  "music video videos film films movie movies tv television song songs album albums audio mix soundtrack",
+);
+const BROAD_GENERIC_MODS = wordSet(
+  "the a an of in for with and or to on at by from best top new old good great big small high low " +
+  "modern classic real true local global world general basic advanced simple easy quick fast slow deep " +
+  "how why what diy home daily weekly popular famous experimental instrumental indie alternative mainstream " +
+  "digital online social public free open personal pro techniques technique methods method skills skill style styles " +
+  "design designs making make build building creation development engineering science theory history culture art arts craft " +
+  "industry market business analysis research study studies management systems system principles fundamentals essentials " +
+  "optimization optimizing processing maintenance solutions solution strategy strategies patterns profile profiles lifestyle living " +
+  "aesthetic vibes mood focus relaxing chill funny weird crazy celebrity star random misc stuff things level stage " +
+  "experience truth impact ratio comparison mishap accident varieties variety types kinds way ways future past early " +
+  "sustainable eco friendly minimalist outdoor indoor natural fine",
+);
+const BROAD_UMBRELLA_FAMILY = new Map<string, string>(
+  (
+    "pop:pop rock:rock hiphop:rap,hip,hop jazz:jazz blues:blues metal:metal punk:punk folk:folk country:country " +
+    "soul:soul funk:funk disco:disco techno:techno house:house trance:trance ambient:ambient trap:trap " +
+    "electronic:electronic,edm,dance classical:classical reggae:reggae club:club " +
+    "comedy:comedy,standup,stand,up,skit,humor,satire drama:drama horror:horror action:action fantasy:fantasy " +
+    "anime:anime animation:animation,cartoon gaming:gaming,game,games,esports,hero " +
+    "tech:tech,technology,computer,computers,computing software:software,programming,coding,code,developer,app " +
+    "hardware:hardware ai:ai web:web data:data gardening:gardening,garden plants:plants,plant " +
+    "cooking:cooking,cook,kitchen,recipe,recipes,grilling food:food,dining,snack,snacks baking:baking " +
+    "drink:drink,drinks coffee:coffee tea:tea fitness:fitness,workout health:health,wellness sports:sports,sport " +
+    "fishing:fishing hunting:hunting camping:camping travel:travel fashion:fashion beauty:beauty,makeup " +
+    "shopping:shopping cars:cars,car,auto,automotive finance:finance,investing,money,economy,stocks,stock,consumer " +
+    "crypto:crypto politics:politics,political law:law crime:crime police:police military:military war:war " +
+    "education:education,learning math:math physics:physics chemistry:chemistry biology:biology nature:nature " +
+    "animals:animals space:space photography:photography writing:writing reading:reading books:books " +
+    "painting:painting drawing:drawing pottery:pottery woodworking:woodworking electronics:electronics " +
+    "mechanics:mechanics architecture:architecture aerospace:aerospace farm:farm equipment:equipment " +
+    "entertainment:entertainment scam:scam vinyl:vinyl bread:bread meat:meat spice:spice"
+  )
+    .split(" ")
+    .flatMap(entry => {
+      const [fam, words] = entry.split(":");
+      return words.split(",").map(w => [w, fam] as const);
+    }),
+);
+const BROAD_ERA_FAMILIES = wordSet(
+  "pop rock hiphop jazz blues metal punk folk country soul funk disco techno house trance ambient " +
+  "trap electronic classical reggae club comedy drama horror action fantasy anime animation gaming fashion cars",
+);
 const BROAD_EXEMPT_COMPOUNDS = [/\bhigh[-\s]performance\s+computing\b/];
 const BROAD_ERA_TOKEN_RE = /^(\d{2}s|(19|20)\d{2}s?)$/;
 const BROAD_DECADE_RE = /^([2-9]0s|00s|10s|(19\d0|20[01]0)s)$/;
 const BROAD_HIST_YEAR_RE = /^(19\d{2}|20[01]\d)$/;
 const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+const TOPIC_MAX_WORDS = 4;
+const TOPIC_SINGLE_SONG_RE =
+  /\b(official(\s+(audio|video|music\s+video|lyric\s+video))?|solo\s+track|jazz\s+standard|music\s+video|lyric\s+video|anthem)\b/i;
+const TOPIC_ACADEMIC_SUFFIX_RE =
+  /\b(analysis|studies|methods|techniques|protocols|principles|methodology|instrumentation|management|theory|commentary|interviews|optimization|development)\s*$/i;
+const TOPIC_ACADEMIC_ALLOWLIST = new Set([
+  "finite element analysis", "technical analysis", "game development", "web development",
+  "software development", "music theory", "color theory", "state management", "film analysis",
+]);
+const TOPIC_SINGLE_CLIP_RE =
+  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|part\s+\d+|episode\s+\d+|short\s+form|streamer\s+clips)\b|vs(?:\.(?=\s|$)|\b))/i;
+
+const normalizeTopicPhrase = (phrase: string): string =>
+  String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
+
+const isAllowlistedAcademicTopic = (norm: string): boolean =>
+  TOPIC_ACADEMIC_ALLOWLIST.has(norm) ||
+  [...TOPIC_ACADEMIC_ALLOWLIST].some(allowed => norm.endsWith(` ${allowed}`));
+
+/** True when a topic has a banned non-niche shape (single-song, >4 words, academic suffix, or clip/episode). */
+export function isRejectedTopicShape(phrase: string): boolean {
+  const norm = normalizeTopicPhrase(phrase);
+  if (!norm || norm.split(/\s+/).filter(Boolean).length > TOPIC_MAX_WORDS) return true;
+  if (TOPIC_SINGLE_SONG_RE.test(norm) || TOPIC_SINGLE_CLIP_RE.test(norm)) return true;
+  return TOPIC_ACADEMIC_SUFFIX_RE.test(norm) && !isAllowlistedAcademicTopic(norm);
+}
 
 function classifyTopicTokens(rawTokens: string[]): { families: Set<string>; specificCount: number } {
   const families = new Set<string>();
@@ -504,8 +492,9 @@ function hasValidEraQualifier(rawTokens: string[], families: Set<string>): boole
 
 /** True when a topic lacks a specific subcategory, entity, process, or valid era qualifier. */
 export function isTooBroadTopic(phrase: string): boolean {
-  const norm = String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
+  const norm = normalizeTopicPhrase(phrase);
   if (!norm) return true;
+  if (isAllowlistedAcademicTopic(norm)) return false;
   if (BROAD_EXEMPT_COMPOUNDS.some(re => re.test(norm))) return false;
   if (BROAD_CJK_RE.test(norm) && norm.replace(/\s+/g, "").length >= 2) return false;
   const rawTokens = norm.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -516,57 +505,36 @@ export function isTooBroadTopic(phrase: string): boolean {
   return !hasValidEraQualifier(rawTokens, families);
 }
 
-/** Drop overly broad topics while preserving order. */
+/** Drop overly broad or non-niche topic shapes while preserving order. */
 export function filterSpecificTopics(topics: string[]): string[] {
-  return topics.filter(t => !isTooBroadTopic(t));
+  return topics.filter(t => !isTooBroadTopic(t) && !isRejectedTopicShape(t));
 }
 
 /** Extract topics from a prism /chat response */
 export function extractTopicsFromResponse(data: any): string[] {
-  // The /chat response is { text, thinking, provider, model, usage, ... }
   const text = data?.text || "";
+  const cleanList = (arr: unknown[]): string[] =>
+    arr.map(t => (typeof t === "string" ? t.trim().toLowerCase() : "")).filter(Boolean);
 
-  // Try to parse as JSON first (prism may return the tool call result as text)
   try {
     const parsed = JSON.parse(text);
-    if (Array.isArray(parsed?.topics)) {
-      return parsed.topics.map((t: any) =>
-        typeof t === "string" ? t.trim().toLowerCase() : ""
-      ).filter(Boolean);
-    }
-    if (Array.isArray(parsed)) {
-      return parsed.map((t: any) =>
-        typeof t === "string" ? t.trim().toLowerCase() : ""
-      ).filter(Boolean);
-    }
-  } catch {
-    // Not JSON, try regex extraction
-  }
+    if (Array.isArray(parsed?.topics)) return cleanList(parsed.topics);
+    if (Array.isArray(parsed)) return cleanList(parsed);
+  } catch { /* fall through to regex extraction */ }
 
-  // Try to extract JSON array from text
   const jsonMatch = text.match(/\[[\s\S]*?\]/);
   if (jsonMatch) {
     try {
       const arr = JSON.parse(jsonMatch[0]);
-      if (Array.isArray(arr)) {
-        return arr.map((t: any) =>
-          typeof t === "string" ? t.trim().toLowerCase() : ""
-        ).filter(Boolean);
-      }
+      if (Array.isArray(arr)) return cleanList(arr);
     } catch { /* ignore */ }
   }
 
-  // Try to find topics in tool call format within text
   const toolCallMatch = text.match(/"topics"\s*:\s*\[[\s\S]*?\]/);
   if (toolCallMatch) {
     try {
-      const wrapper = `{${toolCallMatch[0]}}`;
-      const parsed = JSON.parse(wrapper);
-      if (Array.isArray(parsed.topics)) {
-        return parsed.topics.map((t: any) =>
-          typeof t === "string" ? t.trim().toLowerCase() : ""
-        ).filter(Boolean);
-      }
+      const parsed = JSON.parse(`{${toolCallMatch[0]}}`);
+      if (Array.isArray(parsed.topics)) return cleanList(parsed.topics);
     } catch { /* ignore */ }
   }
 
@@ -1334,23 +1302,52 @@ export function extractVideoExtractionsFromResponse(data: any): { id: string; to
   return [];
 }
 
+const MAX_EXISTING_TOPICS = 60;
+
+/** Sanitize optional existingTopics to unique non-empty trimmed strings, capped at 60. */
+export function sanitizeExistingTopics(existingTopics?: unknown): string[] {
+  if (!Array.isArray(existingTopics)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of existingTopics) {
+    const trimmed = typeof item === "string" ? item.trim() : "";
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    seen.add(key);
+    clean.push(trimmed);
+    if (clean.length >= MAX_EXISTING_TOPICS) break;
+  }
+  return clean;
+}
+
+/** Build the per-batch extraction prompt, appending canonical existing topics when provided. */
+export function buildExtractUserMessage(chunk: LikedVideoInput[], existingTopics?: string[]): string {
+  const lines = chunk.map(v => {
+    const bits = [`id: ${v.id}`, `title: ${v.title}`];
+    if (v.channel) bits.push(`channel: ${v.channel}`);
+    if (typeof v.durationSecs === "number") bits.push(`duration: ${Math.round(v.durationSecs / 60)}min`);
+    if (typeof v.ageDays === "number") bits.push(`age: ${Math.round(v.ageDays)}d`);
+    return "- " + bits.join(" | ");
+  });
+  const canonical = sanitizeExistingTopics(existingTopics);
+  const existingLine = canonical.length > 0
+    ? `\n\nExisting niche topics (REUSE one of these verbatim whenever it accurately fits the video's niche instead of coining a synonym): [${canonical.join(", ")}]`
+    : "";
+  return `Videos I liked:\n${lines.join("\n")}${existingLine}\n\nName 1-3 niche topics per video.`;
+}
+
 export async function extractVideoTopics(
   videos: LikedVideoInput[],
   modelHint?: string,
-  providerHint?: string
+  providerHint?: string,
+  existingTopics?: string[],
 ): Promise<VideoExtraction[]> {
   if (videos.length === 0) return [];
   const { model, provider } = await resolveProviderAndModel(modelHint, providerHint);
+  const canonicalTopics = sanitizeExistingTopics(existingTopics);
 
   const runBatch = async (chunk: LikedVideoInput[], batchIndex: number): Promise<{ id: string; topics: string[] }[]> => {
-    const lines = chunk.map(v => {
-      const bits = [`id: ${v.id}`, `title: ${v.title}`];
-      if (v.channel) bits.push(`channel: ${v.channel}`);
-      if (typeof v.durationSecs === "number") bits.push(`duration: ${Math.round(v.durationSecs / 60)}min`);
-      if (typeof v.ageDays === "number") bits.push(`age: ${Math.round(v.ageDays)}d`);
-      return "- " + bits.join(" | ");
-    });
-    const userMessage = `Videos I liked:\n${lines.join("\n")}\n\nName 1-3 niche topics per video.`;
+    const userMessage = buildExtractUserMessage(chunk, canonicalTopics);
 
     const MAX_RETRIES = 2;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -1662,9 +1659,8 @@ export async function judgeTopicGrounding(
   return { judged, failedBatches, totalBatches: chunks.length };
 }
 
-export async function generateSimilarTopics(ctx: SimilarContext): Promise<string[]> {
-  const { model, provider } = await resolveProviderAndModel(ctx.model, ctx.provider);
-
+/** Build the user prompt for /similar, including compact taste cluster names when supplied. */
+export function buildSimilarUserMessage(ctx: SimilarContext): string {
   const liked = ctx.interests.slice(0, 15).join(", ");
   const disliked = ctx.disliked.slice(0, 10).join(", ");
   const likedVideos = (ctx.likedVideos || []).slice(-15).join("; ");
@@ -1672,14 +1668,13 @@ export async function generateSimilarTopics(ctx: SimilarContext): Promise<string
   const recentUsed = ctx.recentUsed.slice(-20).join(", ");
   const burnedList = ctx.burnedQueries.slice(-30).join(", ");
   const numTopics = ctx.numTopics || 10;
-
   const profileLine = ctx.tasteProfile ? `WHO I AM AS A VIEWER: ${ctx.tasteProfile}\n\n` : "";
-  const seeds = Array.from(new Set(
-    [ctx.query].concat(ctx.seeds || []).map(x => (x || "").trim()).filter(Boolean)
-  )).slice(0, 8);
-  const seedLine = seeds.length > 1
-    ? `\nSeed topics I have shown real interest in, strongest first: [${seeds.map(x => `"${x}"`).join(", ")}]`
-    : "";
+  const seeds = Array.from(new Set([ctx.query].concat(ctx.seeds || []).map(x => (x || "").trim()).filter(Boolean))).slice(0, 8);
+  const seedLine = seeds.length > 1 ? `\nSeed topics I have shown real interest in, strongest first: [${seeds.map(x => `"${x}"`).join(", ")}]` : "";
+  const clusterNames = Array.isArray(ctx.likedClusters)
+    ? ctx.likedClusters.map(c => (c && typeof c.name === "string" ? c.name.trim() : "")).filter(Boolean).slice(0, 8)
+    : [];
+  const clustersLine = clusterNames.length > 0 ? `\nTaste clusters: [${clusterNames.join(", ")}]` : "";
   const failedExamples = (ctx.failedExamples || []).slice(-10).join(", ");
   const failedLine = failedExamples
     ? `\nTopics that FAILED for this user — study their SHAPE and avoid producing anything of the same shape, not just the same words: [${failedExamples}]`
@@ -1687,8 +1682,8 @@ export async function generateSimilarTopics(ctx: SimilarContext): Promise<string
   const ask = seeds.length > 1
     ? `Suggest ${numTopics} topics related to these seeds — at least half must be directly adjacent to "${seeds[0]}".`
     : `Suggest ${numTopics} topics related to "${ctx.query}".`;
-  const userMessage = `${profileLine}Search query: "${ctx.query}"${seedLine}
-My interest topics: [${liked}]
+  return `${profileLine}Search query: "${ctx.query}"${seedLine}
+My interest topics: [${liked}]${clustersLine}
 Videos I actually liked (strongest signal): [${likedVideos}]
 Videos I saved to watch later (strong signal): [${watchlist}]
 Disliked: [${disliked}]
@@ -1696,6 +1691,11 @@ Recently used (avoid these): [${recentUsed}]
 Failed queries (don't reuse these exact phrases): [${burnedList}]${failedLine}${buildOutcomesBlock(ctx.topicOutcomes)}
 
 ${ask}`;
+}
+
+export async function generateSimilarTopics(ctx: SimilarContext): Promise<string[]> {
+  const { model, provider } = await resolveProviderAndModel(ctx.model, ctx.provider);
+  const userMessage = buildSimilarUserMessage(ctx);
 
   const MAX_RETRIES = 2;
   let lastError: Error | null = null;
@@ -1720,7 +1720,10 @@ ${ask}`;
 
       const topics = filterSpecificTopics(extractTopicsFromResponse(data));
       if (topics.length > 0) {
-        logger.info(`[WallgardenService] Similar topics for "${ctx.query}" returned ${topics.length} topics via ${provider}/${model}`);
+        logger.info(
+          `[WallgardenService] Similar topics for "${ctx.query}" returned ${topics.length} topics ` +
+          `${ctx.promptVariant ? `[${ctx.promptVariant}] ` : ""}via ${provider}/${model}`
+        );
         return topics;
       }
 

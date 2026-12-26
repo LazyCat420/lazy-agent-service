@@ -7,7 +7,11 @@ import {
   validateChannelTitle,
   aggregateChannelVerdict,
   isTooBroadTopic,
+  isRejectedTopicShape,
   filterSpecificTopics,
+  sanitizeExistingTopics,
+  buildExtractUserMessage,
+  buildSimilarUserMessage,
 } from "../WallgardenService.js";
 
 // Captured verbatim from Gold Spark (gemma-4-26B) when asked for 100 topics.
@@ -373,6 +377,164 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "70's music videos",
       "raku kiln reduction",
     ]);
+  });
+
+  it("rejects single-song / channel-official shapes while allowing era-anchored plural music videos", () => {
+    const rejected = [
+      "prince official",
+      "daft punk official audio",
+      "radiohead official video",
+      "nirvana official music video",
+      "song lyric video",
+      "guitar solo track",
+      "miles davis jazz standard",
+      "prince music video",
+      "stadium rock anthem",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    expect(filterSpecificTopics(["prince official", "70s music videos", "90s music videos", "prince music video"])).toEqual([
+      "70s music videos",
+      "90s music videos",
+    ]);
+  });
+
+  it("rejects phrases with more than 4 words", () => {
+    expect(isRejectedTopicShape("vulkan tracy how to make custom shaders")).toBe(true);
+    expect(isRejectedTopicShape("how to build wood fired kiln")).toBe(true);
+    expect(filterSpecificTopics([
+      "vulkan tracy how to make custom shaders",
+      "real-time graphics rendering",
+      "japanese fusion jazz 1980",
+      "no-till cannabis grow",
+    ])).toEqual([
+      "real-time graphics rendering",
+      "japanese fusion jazz 1980",
+      "no-till cannabis grow",
+    ]);
+  });
+
+  it("rejects banned academic suffixes except explicit established YouTube niches", () => {
+    const rejected = [
+      "terpene volatile analysis",
+      "material degradation studies",
+      "botanical preservation methods",
+      "advanced dehydration techniques",
+      "recovery protocols",
+      "design principles",
+      "research methodology",
+      "hardware instrumentation",
+      "project management",
+      "literary criticism theory",
+      "political commentary",
+      "celebrity interviews",
+      "mycelium substrate optimization",
+      "product development",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+
+    const allowlisted = [
+      "finite element analysis",
+      "technical analysis",
+      "game development",
+      "web development",
+      "software development",
+      "music theory",
+      "color theory",
+      "state management",
+      "film analysis",
+      "indie game development",
+      "jazz music theory",
+    ];
+    expect(filterSpecificTopics(allowlisted)).toEqual(allowlisted);
+  });
+
+  it("rejects single-clip, mashup, and episode shapes while keeping valid niches", () => {
+    const rejected = [
+      "office bloopers",
+      "beatles alternate takes",
+      "quake source code comments",
+      "rust vs go",
+      "rust vs. go",
+      "build part 2",
+      "podcast episode 14",
+      "short form comedy",
+      "twitch streamer clips",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+
+    const valid = [
+      "living soil cannabis",
+      "real-time graphics rendering",
+      "70s music videos",
+      "raku kiln reduction",
+      "japanese fusion jazz 1980",
+      "raised bed gardening",
+      "no-till cannabis grow",
+    ];
+    expect(filterSpecificTopics([...rejected, ...valid])).toEqual(valid);
+  });
+});
+
+describe("extractVideoTopics canonicalization helpers", () => {
+  it("sanitizes, deduplicates, and caps existingTopics at 60", () => {
+    const raw = [
+      "  living soil cannabis  ",
+      "",
+      "   ",
+      "Living Soil Cannabis",
+      ...Array.from({ length: 70 }, (_, i) => `niche topic ${i}`),
+    ];
+    const clean = sanitizeExistingTopics(raw);
+    expect(clean).toHaveLength(60);
+    expect(clean[0]).toBe("living soil cannabis");
+    expect(clean[1]).toBe("niche topic 0");
+    expect(sanitizeExistingTopics(undefined)).toEqual([]);
+  });
+
+  it("includes existing niche topics verbatim block in buildExtractUserMessage only when non-empty", () => {
+    const videos = [{ id: "v1", title: "No-Till Living Soil Bed", channel: "Grower" }];
+    const withoutExisting = buildExtractUserMessage(videos);
+    expect(withoutExisting).not.toContain("Existing niche topics");
+
+    const withExisting = buildExtractUserMessage(videos, ["living soil cannabis", "raku kiln reduction"]);
+    expect(withExisting).toContain(
+      "Existing niche topics (REUSE one of these verbatim whenever it accurately fits the video's niche instead of coining a synonym): [living soil cannabis, raku kiln reduction]",
+    );
+  });
+});
+
+describe("buildSimilarUserMessage", () => {
+  it("includes compact taste cluster names when likedClusters are provided", () => {
+    const msg = buildSimilarUserMessage({
+      query: "living soil cannabis",
+      interests: ["raised bed gardening"],
+      disliked: [],
+      recentUsed: [],
+      burnedQueries: [],
+      likedClusters: [
+        { name: "organic horticulture", videos: ["v1"] },
+        { name: "  ceramics & kilns  ", videos: ["v2"] },
+        { videos: ["nameless"] },
+      ],
+    });
+    expect(msg).toContain("Taste clusters: [organic horticulture, ceramics & kilns]");
+  });
+
+  it("omits Taste clusters line when likedClusters is absent or has no names", () => {
+    const msg = buildSimilarUserMessage({
+      query: "living soil cannabis",
+      interests: ["raised bed gardening"],
+      disliked: [],
+      recentUsed: [],
+      burnedQueries: [],
+    });
+    expect(msg).not.toContain("Taste clusters:");
   });
 });
 

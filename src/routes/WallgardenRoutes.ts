@@ -6,6 +6,7 @@ import {
   generateSimilarTopics,
   rateTopics,
   extractVideoTopics,
+  sanitizeExistingTopics,
   generateTasteProfile,
   judgeTopicGrounding,
   recommendChannels,
@@ -179,10 +180,11 @@ router.post("/brainstorm", async (req: Request, res: Response) => {
 // (rated for domain anchoring; C-tier dropped).
 router.post("/extract-topics", async (req: Request, res: Response) => {
   try {
-    const { videos, model, provider } = req.body as {
+    const { videos, model, provider, existingTopics } = req.body as {
       videos?: LikedVideoInput[];
       model?: string;
       provider?: string;
+      existingTopics?: string[];
     };
 
     if (!Array.isArray(videos) || videos.length === 0) {
@@ -196,7 +198,13 @@ router.post("/extract-topics", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "no valid videos (each needs id + title)" });
     }
 
-    const extractions = await extractVideoTopics(valid, model, provider);
+    const cleanExisting = sanitizeExistingTopics(existingTopics);
+    const extractions = await extractVideoTopics(
+      valid,
+      model,
+      provider,
+      cleanExisting.length > 0 ? cleanExisting : undefined,
+    );
     res.json({ extractions, count: extractions.length });
   } catch (err: any) {
     logger.error(`[WallgardenRoutes] /extract-topics error: ${err.message}`);
@@ -269,8 +277,10 @@ router.post("/similar", async (req: Request, res: Response) => {
       likedVideos = [],
       watchlist = [],
       tasteProfile,
+      likedClusters,
       failedExamples,
       topicOutcomes,
+      promptVariant,
       seeds,
       rateFit,
       numTopics,
@@ -292,10 +302,12 @@ router.post("/similar", async (req: Request, res: Response) => {
       likedVideos,
       watchlist,
       tasteProfile,
+      likedClusters,
       // This route used to drop failedExamples on the floor — the client has
       // always sent it, and it now carries measured-ignored topics.
       failedExamples,
       topicOutcomes,
+      promptVariant,
       numTopics,
       model,
       provider,
@@ -321,6 +333,7 @@ router.post("/similar", async (req: Request, res: Response) => {
       degraded: failedBatches > 0,
       ratingFailedBatches: failedBatches,
       ratingTotalBatches: totalBatches,
+      promptVariant: promptVariant || null,
       rateFit: withFit,
     });
   } catch (err: any) {
