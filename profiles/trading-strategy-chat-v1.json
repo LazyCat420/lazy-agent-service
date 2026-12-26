@@ -15,8 +15,7 @@
       "vllm-2",
       "vllm-5",
       "vllm-4",
-      "vllm",
-      "vllm-shim"
+      "vllm"
     ],
     "temperature_range": [
       0,

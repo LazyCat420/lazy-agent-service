@@ -105,18 +105,22 @@ export class DynamicModelResolver {
           const provider = getProvider(inst.id);
           if (!provider?.listModels) {
             return {
-              instanceId: inst.id,
-              baseUrl: inst.baseUrl,
-              nickname: inst.nickname || inst.id,
-              models: [],
-              online: false,
+              status: {
+                instanceId: inst.id,
+                baseUrl: inst.baseUrl,
+                nickname: inst.nickname || inst.id,
+                models: [],
+                online: false,
+              },
+              timedOut: false,
             };
           }
 
+          const timeoutErr = new Error("Probe timeout");
           const res = await Promise.race([
             provider.listModels(),
             new Promise<any>((_, reject) =>
-              setTimeout(() => reject(new Error("Probe timeout")), 6000),
+              setTimeout(() => reject(timeoutErr), 6000),
             ),
           ]);
 
@@ -127,48 +131,61 @@ export class DynamicModelResolver {
             .map((m) => m.key || m.id || "")
             .filter(Boolean);
           return {
-            instanceId: inst.id,
-            baseUrl: inst.baseUrl,
-            nickname: inst.nickname || inst.id,
-            models,
-            online: models.length > 0,
+            status: {
+              instanceId: inst.id,
+              baseUrl: inst.baseUrl,
+              nickname: inst.nickname || inst.id,
+              models,
+              online: models.length > 0,
+            },
+            timedOut: false,
           };
-        } catch {
+        } catch (err) {
+          const isTimeout = err instanceof Error && err.message === "Probe timeout";
           return {
-            instanceId: inst.id,
-            baseUrl: inst.baseUrl,
-            nickname: inst.nickname || inst.id,
-            models: [],
-            online: false,
+            status: {
+              instanceId: inst.id,
+              baseUrl: inst.baseUrl,
+              nickname: inst.nickname || inst.id,
+              models: [],
+              online: false,
+            },
+            timedOut: isTimeout,
           };
         }
       }),
     );
 
+    const settledAt = Date.now();
     this.cachedStatuses = results.map((r, i) => {
-      const probed: HostModelStatus =
+      const entry =
         r.status === "fulfilled"
           ? r.value
           : {
-              instanceId: instances[i].id,
-              baseUrl: instances[i].baseUrl,
-              nickname: instances[i].nickname || instances[i].id,
-              models: [],
-              online: false,
+              status: {
+                instanceId: instances[i].id,
+                baseUrl: instances[i].baseUrl,
+                nickname: instances[i].nickname || instances[i].id,
+                models: [],
+                online: false,
+              },
+              timedOut: false,
             };
+      const probed = entry.status;
       if (probed.online && probed.models.length > 0) {
-        this.lastOnlineByInstance.set(probed.instanceId, { status: probed, ts: now });
+        this.lastOnlineByInstance.set(probed.instanceId, { status: probed, ts: settledAt });
         return probed;
       }
-      if (!force) {
+      if (!force && entry.timedOut) {
         const recent = this.lastOnlineByInstance.get(probed.instanceId);
-        if (recent && now - recent.ts < this.TRANSIENT_OFFLINE_GRACE_MS) {
+        if (recent && settledAt - recent.ts < this.TRANSIENT_OFFLINE_GRACE_MS) {
           return recent.status;
         }
       }
+      this.lastOnlineByInstance.delete(probed.instanceId);
       return probed;
     });
-    this.lastProbeTime = now;
+    this.lastProbeTime = settledAt;
     return this.cachedStatuses;
   }
 
