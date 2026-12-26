@@ -66,8 +66,10 @@ export function normalizeLocalModelId(
 
 export class DynamicModelResolver {
   private static cachedStatuses: HostModelStatus[] = [];
+  private static lastOnlineByInstance = new Map<string, { status: HostModelStatus; ts: number }>();
   private static lastProbeTime = 0;
   private static readonly PROBE_CACHE_TTL_MS = 5000; // 5 seconds cache
+  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 30000; // preserve recently-online host on transient busy timeout
   private static mockStatuses: HostModelStatus[] | null = null;
 
   /**
@@ -80,6 +82,7 @@ export class DynamicModelResolver {
       this.lastProbeTime = Date.now();
     } else {
       this.cachedStatuses = [];
+      this.lastOnlineByInstance.clear();
       this.lastProbeTime = 0;
     }
   }
@@ -113,7 +116,7 @@ export class DynamicModelResolver {
           const res = await Promise.race([
             provider.listModels(),
             new Promise<any>((_, reject) =>
-              setTimeout(() => reject(new Error("Probe timeout")), 2500),
+              setTimeout(() => reject(new Error("Probe timeout")), 6000),
             ),
           ]);
 
@@ -142,17 +145,29 @@ export class DynamicModelResolver {
       }),
     );
 
-    this.cachedStatuses = results.map((r, i) =>
-      r.status === "fulfilled"
-        ? r.value
-        : {
-            instanceId: instances[i].id,
-            baseUrl: instances[i].baseUrl,
-            nickname: instances[i].nickname || instances[i].id,
-            models: [],
-            online: false,
-          },
-    );
+    this.cachedStatuses = results.map((r, i) => {
+      const probed: HostModelStatus =
+        r.status === "fulfilled"
+          ? r.value
+          : {
+              instanceId: instances[i].id,
+              baseUrl: instances[i].baseUrl,
+              nickname: instances[i].nickname || instances[i].id,
+              models: [],
+              online: false,
+            };
+      if (probed.online && probed.models.length > 0) {
+        this.lastOnlineByInstance.set(probed.instanceId, { status: probed, ts: now });
+        return probed;
+      }
+      if (!force) {
+        const recent = this.lastOnlineByInstance.get(probed.instanceId);
+        if (recent && now - recent.ts < this.TRANSIENT_OFFLINE_GRACE_MS) {
+          return recent.status;
+        }
+      }
+      return probed;
+    });
     this.lastProbeTime = now;
     return this.cachedStatuses;
   }

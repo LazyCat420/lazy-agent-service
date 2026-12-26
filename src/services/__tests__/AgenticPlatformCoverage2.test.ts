@@ -311,6 +311,25 @@ describe("DynamicModelResolver.queryLiveHosts", () => {
     expect(fakes.getProvider).toHaveBeenCalledTimes(2);
   });
 
+  it("preserves a recently-online host on transient non-forced probe failure", async () => {
+    fakes.getInstancesByType.mockReturnValue([instances[0]]);
+    fakes.getProvider.mockReturnValue({ listModels: async () => ({ data: [{ id: "Qwen4-35B-A3B-NVFP4" }] }) });
+
+    const first = await DynamicModelResolver.queryLiveHosts(true);
+    expect(first[0].online).toBe(true);
+
+    // Expire 5s cache and simulate transient busy timeout on non-forced probe
+    (DynamicModelResolver as any).lastProbeTime = 0;
+    fakes.getProvider.mockReturnValue({
+      listModels: async () => {
+        throw new Error("Probe timeout");
+      },
+    });
+    const preserved = await DynamicModelResolver.queryLiveHosts(false);
+    expect(preserved[0].online).toBe(true);
+    expect(preserved[0].models).toEqual(["Qwen4-35B-A3B-NVFP4"]);
+  });
+
   const host = (instanceId: string, models: string[]) => ({
     instanceId,
     baseUrl: `http://${instanceId}.test`,
