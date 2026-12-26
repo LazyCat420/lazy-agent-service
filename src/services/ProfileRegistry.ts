@@ -477,9 +477,12 @@ export class ProfileRegistry {
       overrides.model &&
       !profile.model_constraints.allowed_models.includes(overrides.model)
     ) {
+      const targetProviders = overrides.provider
+        ? [String(overrides.provider)]
+        : profile.model_constraints.allowed_providers;
       const liveCheck = DynamicModelResolver.isModelAllowedForProfile(
         overrides.model,
-        profile.model_constraints.allowed_providers,
+        targetProviders,
         profile.role,
       );
       if (!liveCheck.allowed) {

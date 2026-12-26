@@ -123,6 +123,44 @@ describe("Dynamic Model Resolution & Role Tiering", () => {
     }).not.toThrow();
   });
 
+  it("permits DeepSeek on dell2 (vllm-5) and Qwen4 on jetson (vllm) for trading-strategy-chat-v1", async () => {
+    DynamicModelResolver.setMockStatuses([
+      {
+        instanceId: "vllm",
+        baseUrl: "http://10.0.0.30:8000",
+        nickname: "Jetson",
+        models: ["Qwen4-35B-A3B-NVFP4"],
+        online: true,
+      },
+      {
+        instanceId: "vllm-5",
+        baseUrl: "http://10.0.0.37:8888",
+        nickname: "Dell2",
+        models: ["DeepSeek-V4.1-Flash-1214"],
+        online: true,
+      },
+    ]);
+
+    const profile = await ProfileRegistry.loadProfile("trading-strategy-chat-v1");
+    expect(profile).not.toBeNull();
+    expect(profile!.model_constraints.allowed_providers).toContain("vllm-5");
+    expect(profile!.model_constraints.allowed_providers).toContain("vllm");
+
+    expect(() => {
+      ProfileRegistry.validateOverrides(profile!, {
+        provider: "vllm-5",
+        model: "DeepSeek-V4.1-Flash-1214",
+      });
+    }).not.toThrow();
+
+    expect(() => {
+      ProfileRegistry.validateOverrides(profile!, {
+        provider: "vllm",
+        model: "Qwen4-35B-A3B-NVFP4",
+      });
+    }).not.toThrow();
+  });
+
   it("handles single-box fallback when Gold Spark is offline: Jetson absorbs strategy chat tasks", async () => {
     // Gold Spark is offline! Only Jetson is online.
     DynamicModelResolver.setMockStatuses([
