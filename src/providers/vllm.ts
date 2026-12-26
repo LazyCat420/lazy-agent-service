@@ -19,7 +19,6 @@ import {
   processNonStreamingResponse,
   parseSSEStream,
   fetchOpenAICompat,
-  resolveOpenAIResponseFormat,
   rewriteNonLeadingSystemMessages,
   MEDIA_STRATEGIES,
   type OpenAICompletionResponse,
@@ -27,6 +26,7 @@ import {
   normalizeUsage,
 } from "../utils/openai-compat.ts";
 import type { InputMessage } from "../utils/openai-compat.ts";
+import { resolveOpenAIResponseFormat } from "../utils/responseFormat.ts";
 import { extractToolContext } from "../services/TradingToolContext.ts";
 import { bindRecoveredToolArgs } from "../services/TradingToolStream.ts";
 import { currentRequestPriority } from "../services/RequestPriority.ts";

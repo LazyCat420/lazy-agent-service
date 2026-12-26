@@ -1,7 +1,7 @@
 import logger from "../../logger.js";
 import type { ChatMessage, StreamChunk } from "../../types/provider.ts";
 import type { CoreModel, CoreModelRequest } from "../../core/loop/types.ts";
-import { resolveOpenAIResponseFormat } from "../../utils/openai-compat.ts";
+import { resolveOpenAIResponseFormat } from "../../utils/responseFormat.ts";
 import {
   KvGateTimeoutError,
   acquirePoolInFlight,
