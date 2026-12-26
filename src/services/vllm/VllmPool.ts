@@ -259,7 +259,14 @@ export function acquirePoolInFlight(name: string): void {
 export function releasePoolInFlight(name: string): void {
   const normalized = resolveUpstreamAlias(name);
   const current = inFlight.get(normalized) || 0;
-  if (current > 0) inFlight.set(normalized, current - 1);
+  if (current > 0) {
+    const next = current - 1;
+    inFlight.set(normalized, next);
+    const cached = gaugeCache.get(normalized);
+    if (cached && cached.inFlightAtScrape > next) {
+      cached.inFlightAtScrape = next;
+    }
+  }
 }
 
 /** Attribute one delivered response to the member that served it. */

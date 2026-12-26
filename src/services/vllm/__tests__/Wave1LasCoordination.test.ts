@@ -565,10 +565,23 @@ describe("Wave 1 LAS coordination", () => {
         );
         expect(pooledRes.statusCode).toBe(503);
         expect(pooledRes.headers["Retry-After"]).toBe("5");
-
         acquired.release();
+      } finally {
+        if (prevTimeout === undefined) delete process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+        else process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = prevTimeout;
+        if (prevPoll === undefined) delete process.env.VLLM_POOL_KV_GATE_POLL_MS;
+        else process.env.VLLM_POOL_KV_GATE_POLL_MS = prevPoll;
+      }
+    });
 
-        // Direct route atomically reserves KV capacity so two concurrent direct requests at 7/8 admit one and shed the other with 503.
+    it("atomically reserves KV capacity for concurrent direct requests even after a pre-scrape release", async () => {
+      const prevTimeout = process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;
+      const prevPoll = process.env.VLLM_POOL_KV_GATE_POLL_MS;
+      process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS = "0";
+      process.env.VLLM_POOL_KV_GATE_POLL_MS = "10";
+      try {
+        // Hold a pre-scrape reservation, scrape 7/8, then release it before two direct requests arrive.
+        acquirePoolInFlight("dell2");
         const directGate = Promise.withResolvers<Response>();
         vi.stubGlobal(
           "fetch",
@@ -582,7 +595,9 @@ describe("Wave 1 LAS coordination", () => {
             return directGate.promise;
           }),
         );
-        clearPoolCaches();
+        await checkKvMetricsGate("dellbox1", 8);
+        releasePoolInFlight("dell2");
+
         const directRes1 = shimResponse();
         const directRes2 = shimResponse();
         const reqObj = {
