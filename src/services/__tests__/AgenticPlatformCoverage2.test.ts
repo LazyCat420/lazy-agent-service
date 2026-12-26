@@ -319,7 +319,7 @@ describe("DynamicModelResolver.queryLiveHosts", () => {
     expect(first[0].online).toBe(true);
 
     // Expire 5s cache and simulate transient busy timeout on non-forced probe
-    (DynamicModelResolver as any).lastProbeTime = 0;
+    (DynamicModelResolver as unknown as { lastProbeTime: number }).lastProbeTime = 0;
     fakes.getProvider.mockReturnValue({
       listModels: async () => {
         throw new Error("Probe timeout");
