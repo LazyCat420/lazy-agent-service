@@ -71,8 +71,18 @@ export class DynamicModelResolver {
   private static probeSeq = 0;
   private static lastPublishedSeq = 0;
   private static readonly PROBE_CACHE_TTL_MS = 5000; // 5 seconds cache
-  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 30000; // preserve recently-online host on transient busy timeout
+  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 65000; // covers vllm-shim 30s-60s cooldown & busy probe blips
   private static mockStatuses: HostModelStatus[] | null = null;
+
+  private static isTransientProbeError(err: unknown): boolean {
+    if (err instanceof Error) {
+      if (err.message === "Probe timeout" || err.name === "AbortError" || err.name === "TimeoutError") {
+        return true;
+      }
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    return /API error:\s*(502|503|504)\b/i.test(msg) || /\b(timed?\s*out|aborted due to timeout)\b/i.test(msg);
+  }
 
   /**
    * For testing: stub host model statuses
@@ -115,7 +125,7 @@ export class DynamicModelResolver {
                 models: [],
                 online: false,
               },
-              timedOut: false,
+              transientFailure: false,
             };
           }
 
@@ -141,10 +151,9 @@ export class DynamicModelResolver {
               models,
               online: models.length > 0,
             },
-            timedOut: false,
+            transientFailure: false,
           };
         } catch (err) {
-          const isTimeout = err instanceof Error && err.message === "Probe timeout";
           return {
             status: {
               instanceId: inst.id,
@@ -153,7 +162,7 @@ export class DynamicModelResolver {
               models: [],
               online: false,
             },
-            timedOut: isTimeout,
+            transientFailure: this.isTransientProbeError(err),
           };
         }
       }),
@@ -176,14 +185,14 @@ export class DynamicModelResolver {
                 models: [],
                 online: false,
               },
-              timedOut: false,
+              transientFailure: false,
             };
       const probed = entry.status;
       if (probed.online && probed.models.length > 0) {
         this.lastOnlineByInstance.set(probed.instanceId, { status: probed, ts: settledAt });
         return probed;
       }
-      if (!force && entry.timedOut) {
+      if (!force && entry.transientFailure) {
         const recent = this.lastOnlineByInstance.get(probed.instanceId);
         if (recent && settledAt - recent.ts < this.TRANSIENT_OFFLINE_GRACE_MS) {
           return recent.status;
