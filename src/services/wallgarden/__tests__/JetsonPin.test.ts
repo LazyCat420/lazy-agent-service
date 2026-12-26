@@ -189,4 +189,78 @@ describe("Jetson pin", () => {
 
     await expect(recommendChannels({ channels: ["Old Channel"] })).rejects.toThrow(expected);
   });
+
+  it("does not cache an offline Jetson for 60s and recovers on the next discovery call", async () => {
+    onlineBoxes = { [GOLD_SPARK_URL]: GOLD_SPARK_MODEL };
+    const { discoverModels, JETSON_PROVIDER } = await loadService();
+
+    const first = await discoverModels();
+    expect(first.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+
+    // Jetson comes back immediately; must not remain locked offline for 60s.
+    onlineBoxes = { [JETSON_URL]: JETSON_MODEL, [GOLD_SPARK_URL]: GOLD_SPARK_MODEL };
+    const second = await discoverModels();
+    expect(second.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+      status: "online",
+      model: JETSON_MODEL,
+    });
+  });
+
+  it("preserves a recently-online Jetson across transient 503 and timeout blips within the grace window", async () => {
+    vi.useFakeTimers();
+    try {
+      const { discoverModels, JETSON_PROVIDER } = await loadService();
+      let mode: "ok" | "503" | "timeout" = "ok";
+      vi.stubGlobal("fetch", async (url: unknown) => {
+        const u = String(url);
+        if (!u.endsWith("/v1/models")) throw new Error(`unexpected fetch: ${u}`);
+        if (u.startsWith(JETSON_URL)) {
+          if (mode === "503") return { ok: false, status: 503 } as any;
+          if (mode === "timeout") {
+            const err = new Error("timed out");
+            err.name = "TimeoutError";
+            throw err;
+          }
+          return { ok: true, json: async () => ({ data: [{ id: JETSON_MODEL }] }) } as any;
+        }
+        return { ok: false, status: 404 } as any;
+      });
+
+      const initial = await discoverModels();
+      expect(initial.find(b => b.id === JETSON_PROVIDER)?.status).toBe("online");
+
+      // Advance past the 60s model cache TTL but stay inside the 65s transient grace window.
+      vi.advanceTimersByTime(61_000);
+      mode = "503";
+      const during503 = await discoverModels();
+      expect(during503.find(b => b.id === JETSON_PROVIDER)).toMatchObject({
+        status: "online",
+        model: JETSON_MODEL,
+      });
+
+      // Advance past the 65s transient grace window from the last good probe.
+      vi.advanceTimersByTime(6_000);
+      mode = "timeout";
+      const afterGrace = await discoverModels();
+      expect(afterGrace.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops Jetson offline immediately on non-transient failures even after being online", async () => {
+    vi.useFakeTimers();
+    try {
+      const { discoverModels, JETSON_PROVIDER } = await loadService();
+      const first = await discoverModels();
+      expect(first.find(b => b.id === JETSON_PROVIDER)?.status).toBe("online");
+
+      vi.advanceTimersByTime(61_000);
+      onlineBoxes = { [GOLD_SPARK_URL]: GOLD_SPARK_MODEL }; // throws connection refused
+      const second = await discoverModels();
+      expect(second.find(b => b.id === JETSON_PROVIDER)?.status).toBe("offline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

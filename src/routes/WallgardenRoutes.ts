@@ -14,6 +14,7 @@ import {
   validateDomainFocus,
   normalizeDomainFocus,
   financeShareOfInterests,
+  hasTasteEvidence,
   type BrainstormContext,
   type SimilarContext,
   type LikedVideoInput,
@@ -141,7 +142,8 @@ router.post("/brainstorm", async (req: Request, res: Response) => {
     // Grade for domain-anchoring AND fit for this viewer, drop the floating
     // abstractions and the other-person topics, and hand the client a
     // starting weight per topic. `rateFit: false` is the free-baseline arm.
-    const withFit = rateFit !== false;
+    const taste = { tasteProfile, likedTitles: likedVideos, interests };
+    const withFit = rateFit !== false && hasTasteEvidence(taste);
     const roles = new Map(raw.map(t => [t.topic.toLowerCase(), t.role] as const));
     const byTopic = new Map(raw.map(t => [t.topic.toLowerCase(), t] as const));
     const { rated, failedBatches, totalBatches } = await rateTopics(
@@ -149,7 +151,7 @@ router.post("/brainstorm", async (req: Request, res: Response) => {
       model,
       provider,
       withFit
-        ? { taste: { tasteProfile, likedTitles: likedVideos, interests }, roles }
+        ? { taste, roles }
         : { roles },
     );
     const enriched = rated.map(r => {
@@ -316,13 +318,14 @@ router.post("/similar", async (req: Request, res: Response) => {
     // /similar output used to enter the client's pool ungraded at weight 4.
     // Same rater as brainstorm; these are adjacent to something the user
     // already engaged with, so every one is role "adjacent".
-    const withFit = rateFit !== false;
+    const taste = { tasteProfile, likedTitles: likedVideos, interests };
+    const withFit = rateFit !== false && hasTasteEvidence(taste);
     const roles = new Map(topics.map(t => [t.toLowerCase(), "adjacent" as const]));
     const { rated, failedBatches, totalBatches } = await rateTopics(
       topics,
       model,
       provider,
-      withFit ? { taste: { tasteProfile, likedTitles: likedVideos, interests }, roles } : { roles },
+      withFit ? { taste, roles } : { roles },
     );
 
     res.json({

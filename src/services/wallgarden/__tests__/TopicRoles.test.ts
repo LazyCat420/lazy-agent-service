@@ -209,6 +209,21 @@ describe("rateTopics with and without taste", () => {
     expect(rated[0].weight).toBe(UNRATED_WEIGHT);
     expect(rated[0].unrated).toBe(true);
   });
+
+  it("falls back to anchoring-only when taste object has no non-empty evidence", async () => {
+    const { rateTopics } = await loadService();
+    replyFor = () => '{"ratings":[{"t":"no-till cannabis growing","tier":"A"}]}';
+    const { rated } = await rateTopics(
+      ["no-till cannabis growing"],
+      undefined,
+      undefined,
+      { taste: { tasteProfile: "   ", likedTitles: [], interests: [] } },
+    );
+    expect(systemOf(chatBodies[0])).not.toContain("FIT");
+    expect(userOf(chatBodies[0])).not.toContain("TOPICS TO RATE");
+    expect(rated).toHaveLength(1);
+    expect(rated[0]).toMatchObject({ topic: "no-till cannabis growing", tier: "A", weight: 8 });
+  });
 });
 
 describe("/similar body", () => {

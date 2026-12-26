@@ -20,8 +20,12 @@ interface VllmBoxInfo {
 }
 
 let modelCache: VllmBoxInfo[] = [];
-let modelCacheTimestamp = 0;
+let modelCacheExpiresAt = 0;
+const lastOnlineByBox = new Map<string, { box: VllmBoxInfo; ts: number }>();
 const MODEL_CACHE_TTL_MS = 60_000;
+const TRANSIENT_OFFLINE_GRACE_MS = 65_000;
+const GRACE_CACHE_TTL_MS = 5_000;
+const VLLM_PROBE_TIMEOUT_MS = 5_000;
 
 // ── System Prompts ──────────────────────────────────────────
 // Shared across brainstorm/extract so the quality bar can't drift apart.
@@ -355,21 +359,32 @@ export function financeShareOfInterests(interests: unknown): number | null {
 
 // ── Helpers ─────────────────────────────────────────────────
 
+function isTransientProbeError(err: unknown): boolean {
+  if (err instanceof Error) {
+    if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /API error:\s*(502|503|504)\b/i.test(msg);
+}
+
 /** Query a single vLLM box for its currently loaded model */
-async function queryVllmBox(url: string): Promise<string | null> {
+async function queryVllmBox(url: string): Promise<{ model: string | null; transientFailure: boolean }> {
   try {
     const resp = await fetch(`${url}/v1/models`, {
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(VLLM_PROBE_TIMEOUT_MS),
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      const transientFailure = resp.status === 502 || resp.status === 503 || resp.status === 504;
+      return { model: null, transientFailure };
+    }
     const data: any = await resp.json();
     const models = data?.data;
     if (Array.isArray(models) && models.length > 0) {
-      return models[0].id || null;
+      return { model: models[0].id || null, transientFailure: false };
     }
-    return null;
-  } catch {
-    return null;
+    return { model: null, transientFailure: false };
+  } catch (err) {
+    return { model: null, transientFailure: isTransientProbeError(err) };
   }
 }
 
@@ -458,6 +473,8 @@ const TOPIC_ACADEMIC_ALLOWLIST = new Set(
 const TOPIC_SINGLE_CLIP_RE =
   /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream)\s+clips)(?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$)|[([]\s*clip(?:\s+(?:hd|4k|hq))?\s*[)\]](?:\s*(?:[([]\s*)?(?:hd|4k|hq)(?:\s*[)\]])?)?\s*$|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-/]+[\s\-/]+vs(?:\.[\s\-/]*|[\s\-/]+)[^\s\-/]+)/i;
 
+const TOPIC_RAW_HANDLE_RE = /(?:^|\s)@[\w.-]+/;
+
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
 
@@ -465,10 +482,11 @@ const isAllowlistedAcademicTopic = (norm: string): boolean =>
   TOPIC_ACADEMIC_ALLOWLIST.has(norm) ||
   [...TOPIC_ACADEMIC_ALLOWLIST].some(allowed => norm.endsWith(` ${allowed}`));
 
-/** True when a topic has a banned non-niche shape (single-song, >4 words, academic suffix, or clip/episode). */
+/** True when a topic has a banned non-niche shape (single-song, >4 words, academic suffix, @handle, or clip/episode). */
 export function isRejectedTopicShape(phrase: string): boolean {
   const norm = normalizeTopicPhrase(phrase);
   if (!norm || norm.split(/\s+/).filter(Boolean).length > TOPIC_MAX_WORDS) return true;
+  if (TOPIC_RAW_HANDLE_RE.test(norm)) return true;
   if (TOPIC_SINGLE_SONG_RE.test(norm) || WG_BRACKETED_RELEASE_RE.test(norm) || TOPIC_SINGLE_CLIP_RE.test(norm)) return true;
   return TOPIC_ACADEMIC_SUFFIX_RE.test(norm) && !isAllowlistedAcademicTopic(norm);
 }
@@ -602,7 +620,7 @@ async function resolveProviderAndModel(
   );
 
   if (!jetson || !jetson.model) {
-    const seen = boxes.map(b => `${b.nickname}=${b.status}`).join(", ") || "none";
+    const seen = boxes.map(b => `${b.nickname}(${b.id})=${b.status}`).join(", ") || "none";
     throw new Error(
       `Jetson (${JETSON_PROVIDER}) is offline or has no model loaded. Wallgarden is ` +
       `pinned to the Jetson and does not fall back to another box. Discovered: ${seen}`
@@ -799,44 +817,60 @@ async function callChat(
 
 export async function discoverModels(): Promise<VllmBoxInfo[]> {
   const now = Date.now();
-  if (modelCache.length > 0 && now - modelCacheTimestamp < MODEL_CACHE_TTL_MS) {
+  if (modelCache.length > 0 && now < modelCacheExpiresAt) {
     return modelCache;
   }
 
   const instances = getInstancesByType("vllm");
-  const results: VllmBoxInfo[] = [];
+  const targets =
+    instances.length > 0
+      ? instances.map(inst => {
+          const entry = inst as InstanceEntry;
+          return { id: entry.id, nickname: entry.nickname || entry.id, url: entry.baseUrl };
+        })
+      : [
+          { id: "vllm", nickname: "Jetson", url: "http://10.0.0.30:8000" },
+          { id: "vllm-2", nickname: "Gold Spark", url: "http://10.0.0.141:8000" },
+        ];
 
-  for (const inst of instances) {
-    const entry = inst as InstanceEntry;
-    const model = await queryVllmBox(entry.baseUrl);
-    results.push({
-      id: entry.id,
-      nickname: entry.nickname || entry.id,
-      url: entry.baseUrl,
-      model,
-      status: model ? "online" : "offline",
-    });
-  }
+  const probes = await Promise.all(
+    targets.map(async target => ({ target, probe: await queryVllmBox(target.url) })),
+  );
 
-  // If no instances in registry, try known defaults
-  if (results.length === 0) {
-    const defaults = [
-      { id: "vllm", nickname: "Jetson", url: "http://10.0.0.30:8000" },
-      { id: "vllm-2", nickname: "Gold Spark", url: "http://10.0.0.141:8000" },
-    ];
-    for (const d of defaults) {
-      const model = await queryVllmBox(d.url);
-      results.push({
-        ...d,
-        model,
-        status: model ? "online" : "offline",
-      });
+  const settledAt = Date.now();
+  let jetsonFreshlyOnline = false;
+  let jetsonGraceRemainingMs = 0;
+  const results: VllmBoxInfo[] = probes.map(({ target, probe }) => {
+    if (probe.model) {
+      const box: VllmBoxInfo = { ...target, model: probe.model, status: "online" };
+      lastOnlineByBox.set(target.id, { box, ts: settledAt });
+      if (target.id === JETSON_PROVIDER) jetsonFreshlyOnline = true;
+      return box;
     }
-  }
+    if (probe.transientFailure) {
+      const recent = lastOnlineByBox.get(target.id);
+      const remaining = recent ? TRANSIENT_OFFLINE_GRACE_MS - (settledAt - recent.ts) : 0;
+      if (recent && remaining > 0) {
+        if (target.id === JETSON_PROVIDER) jetsonGraceRemainingMs = remaining;
+        return recent.box;
+      }
+    }
+    lastOnlineByBox.delete(target.id);
+    return { ...target, model: null, status: "offline" };
+  });
 
-  modelCache = results;
-  modelCacheTimestamp = now;
-  logger.info(`[WallgardenService] Discovered ${results.length} vLLM boxes: ${results.map(r => `${r.nickname}=${r.status}${r.model ? ` (${r.model})` : ""}`).join(", ")}`);
+  if (jetsonFreshlyOnline) {
+    modelCache = results;
+    modelCacheExpiresAt = settledAt + MODEL_CACHE_TTL_MS;
+  } else if (jetsonGraceRemainingMs > 0) {
+    modelCache = results;
+    modelCacheExpiresAt = settledAt + Math.min(GRACE_CACHE_TTL_MS, jetsonGraceRemainingMs);
+  } else {
+    // Never lock Wallgarden offline for 60s on a failed probe so recovery is immediate.
+    modelCache = [];
+    modelCacheExpiresAt = 0;
+  }
+  logger.info(`[WallgardenService] Discovered ${results.length} vLLM boxes: ${results.map(r => `${r.nickname}(${r.id})=${r.status}${r.model ? ` (${r.model})` : ""}`).join(", ")}`);
   return results;
 }
 
@@ -1131,6 +1165,16 @@ export interface RateResult {
   totalBatches: number;
 }
 
+/** True when taste evidence carries at least one non-empty profile, liked title, or interest. */
+export function hasTasteEvidence(taste?: TasteEvidence): boolean {
+  if (!taste) return false;
+  return Boolean(
+    (typeof taste.tasteProfile === "string" && taste.tasteProfile.trim().length > 0) ||
+    (Array.isArray(taste.likedTitles) && taste.likedTitles.some(t => typeof t === "string" && t.trim().length > 0)) ||
+    (Array.isArray(taste.interests) && taste.interests.some(t => typeof t === "string" && t.trim().length > 0)),
+  );
+}
+
 /**
  * Grade topics by domain-anchoring, and — when taste evidence is supplied —
  * by fit for this viewer. Without evidence the prompt and message are
@@ -1145,7 +1189,7 @@ export async function rateTopics(
   if (topics.length === 0) return { rated: [], failedBatches: 0, totalBatches: 0 };
   const { model, provider } = await resolveProviderAndModel(modelHint, providerHint);
   const taste = opts?.taste;
-  const withFit = Boolean(taste);
+  const withFit = hasTasteEvidence(taste);
   const systemPrompt = withFit ? RATE_SYSTEM_PROMPT + RATE_FIT_BLOCK : RATE_SYSTEM_PROMPT;
   const evidenceHeader = withFit
     ? [

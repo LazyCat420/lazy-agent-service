@@ -575,6 +575,15 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     ];
     expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
   });
+
+  it("rejects raw @handle channel handles", () => {
+    for (const handle of ["@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel"]) {
+      expect(isRejectedTopicShape(handle), `expected "${handle}" to be rejected`).toBe(true);
+    }
+    expect(filterSpecificTopics(["@bigabonus", "@big_a_bonus", "raku kiln reduction"])).toEqual([
+      "raku kiln reduction",
+    ]);
+  });
 });
 
 describe("extractVideoTopics canonicalization helpers", () => {
