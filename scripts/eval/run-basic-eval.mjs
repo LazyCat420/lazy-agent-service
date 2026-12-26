@@ -8,7 +8,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { GOLD_SPARK_DEFAULT_URL } from "../../src/services/vllm/VllmTopology.ts";
+import { GOLD_SPARK_DEFAULT_URL } from "../../src/services/vllm/vllmTopologyDefaults.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let QUESTIONS = JSON.parse(readFileSync(resolve(HERE, "questions.json"), "utf8"));

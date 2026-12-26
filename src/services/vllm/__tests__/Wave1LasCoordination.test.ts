@@ -1,6 +1,6 @@
-import { EventEmitter } from "node:events";
 import type { Request as ExpressRequest, Response as ExpressResponse } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shimResponse } from "./shimTestHelper.ts";
 import {
   clearEmbeddingCache,
   EmbeddingGemma2Client,
@@ -526,27 +526,7 @@ describe("Wave 1 LAS coordination", () => {
         await expect(selectPoolMember({ body: {} })).rejects.toBeInstanceOf(KvGateTimeoutError);
 
         // Direct alias route also enforces the KV gate and sheds with 503 when saturated.
-        const res = Object.assign(new EventEmitter(), {
-          statusCode: 200,
-          headersSent: false,
-          output: "",
-          headers: {} as Record<string, string>,
-          status(code: number) {
-            this.statusCode = code;
-            return this;
-          },
-          setHeader(k: string, v: string) {
-            this.headers[k] = v;
-            return this;
-          },
-          json(val: unknown) {
-            this.output = JSON.stringify(val);
-            return this;
-          },
-          end() {
-            return this;
-          },
-        });
+        const res = shimResponse();
         await VllmShimService.handle(
           {
             originalUrl: "/vllm-shim/dellbox1/v1/chat/completions",
@@ -570,30 +550,10 @@ describe("Wave 1 LAS coordination", () => {
         })) {
           chunks.push(chunk);
         }
-        expect(chunks.length).toBeGreaterThanOrEqual(0);
+        expect(chunks).toContain("slot-8-ok");
 
         // Pooled /vllm-shim/qwen saturation returns HTTP 503 with Retry-After (not 500).
-        const pooledRes = Object.assign(new EventEmitter(), {
-          statusCode: 200,
-          headersSent: false,
-          output: "",
-          headers: {} as Record<string, string>,
-          status(code: number) {
-            this.statusCode = code;
-            return this;
-          },
-          setHeader(k: string, v: string) {
-            this.headers[k] = v;
-            return this;
-          },
-          json(val: unknown) {
-            this.output = JSON.stringify(val);
-            return this;
-          },
-          end() {
-            return this;
-          },
-        });
+        const pooledRes = shimResponse();
         await VllmShimService.handle(
           {
             originalUrl: "/vllm-shim/qwen/v1/chat/completions",
@@ -608,7 +568,7 @@ describe("Wave 1 LAS coordination", () => {
 
         acquired.release();
 
-        // Direct route reserves KV capacity for an in-flight request so a 2nd concurrent direct request at 7/8 sheds 503.
+        // Direct route atomically reserves KV capacity so two concurrent direct requests at 7/8 admit one and shed the other with 503.
         const directGate = Promise.withResolvers<Response>();
         vi.stubGlobal(
           "fetch",
@@ -623,19 +583,8 @@ describe("Wave 1 LAS coordination", () => {
           }),
         );
         clearPoolCaches();
-        const makeRes = () =>
-          Object.assign(new EventEmitter(), {
-            statusCode: 200,
-            headersSent: false,
-            output: "",
-            headers: {} as Record<string, string>,
-            status(code: number) { this.statusCode = code; return this; },
-            setHeader(k: string, v: string) { this.headers[k] = v; return this; },
-            json(val: unknown) { this.output = JSON.stringify(val); return this; },
-            end() { return this; },
-          });
-        const directRes1 = makeRes();
-        const directRes2 = makeRes();
+        const directRes1 = shimResponse();
+        const directRes2 = shimResponse();
         const reqObj = {
           originalUrl: "/vllm-shim/dellbox1/v1/chat/completions",
           method: "POST",
@@ -643,16 +592,16 @@ describe("Wave 1 LAS coordination", () => {
           body: { model: "DeepSeek-V4.1-Flash-1214", messages: [{ role: "user", content: "hi" }] },
         } as unknown as ExpressRequest;
         const p1 = VllmShimService.handle(reqObj, directRes1 as unknown as ExpressResponse);
+        const p2 = VllmShimService.handle(reqObj, directRes2 as unknown as ExpressResponse);
         await vi.waitFor(() => expect(poolStats().members.find((m) => m.name === "dell2")?.inFlight).toBe(1));
-        await VllmShimService.handle(reqObj, directRes2 as unknown as ExpressResponse);
-        expect(directRes2.statusCode).toBe(503);
         directGate.resolve(
           new Response(
             JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }] }),
             { status: 200, headers: { "content-type": "application/json" } },
           ),
         );
-        await p1;
+        await Promise.all([p1, p2]);
+        expect([directRes1.statusCode, directRes2.statusCode].sort()).toEqual([200, 503]);
         expect(poolStats().members.find((m) => m.name === "dell2")?.inFlight).toBe(0);
       } finally {
         if (prevTimeout === undefined) delete process.env.VLLM_POOL_KV_GATE_TIMEOUT_MS;

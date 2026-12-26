@@ -6,10 +6,10 @@ import { TradingToolStream, bindToolResponse } from "../TradingToolStream.ts";
 import { filterTradingPayload, recordPayload, recordProviderSnapshot } from "../learning/TradingLearningBoundary.ts";
 import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
-  KvGateTimeoutError, POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels,
+  KvGateTimeoutError, POOL_MEMBERS, cachePoolMemberModels, acquirePoolInFlight,
   extractPreferredMember, markPoolMemberDown, poolMemberCooldownMs, poolMemberDown,
   poolProbeTimeoutMs, poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
-  releasePoolInFlight, selectPoolMember, waitForKvMetricsGate,
+  releasePoolInFlight, reserveKvGatedMember, selectPoolMember, waitForKvMetricsGate,
   type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
 import {
@@ -1020,19 +1020,28 @@ export class VllmShimService {
     if (!isGated) return { shed: false, release: null };
     let kvReserved = false;
     if (isKvGatedMember({ name: upstreamName }) && resolveKvMaxQueueDepth() > 0) {
-      const kvGate = await waitForKvMetricsGate(upstreamName, {
-        maxQueueDepth: resolveKvMaxQueueDepth(),
-        timeoutMs: resolveKvGateTimeoutMs(),
-        pollMs: resolveKvGatePollMs(),
-        excludeLocalReservations: holdsPoolReservation ? 1 : 0,
-      });
-      if (!kvGate.allowed) {
-        this.sendKvGateShed(res, upstreamName, kvGate.queueDepth, kvGate.maxQueueDepth);
-        return { shed: true, release: null };
-      }
-      if (!holdsPoolReservation) {
-        acquirePoolInFlight(upstreamName);
-        kvReserved = true;
+      if (holdsPoolReservation) {
+        const kvGate = await waitForKvMetricsGate(upstreamName, {
+          maxQueueDepth: resolveKvMaxQueueDepth(),
+          timeoutMs: resolveKvGateTimeoutMs(),
+          pollMs: resolveKvGatePollMs(),
+          excludeLocalReservations: 1,
+        });
+        if (!kvGate.allowed) {
+          this.sendKvGateShed(res, upstreamName, kvGate.queueDepth, kvGate.maxQueueDepth);
+          return { shed: true, release: null };
+        }
+      } else {
+        try {
+          await reserveKvGatedMember(upstreamName);
+          kvReserved = true;
+        } catch (err) {
+          if (err instanceof KvGateTimeoutError) {
+            this.sendKvGateShed(res, upstreamName, err.status.queueDepth, err.status.maxQueueDepth);
+            return { shed: true, release: null };
+          }
+          throw err;
+        }
       }
     }
     const releaseKv = () => {

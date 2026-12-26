@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import logger from "../../logger.js";
 import { resolveUpstreamAlias, resolveUpstreamMember } from "./VllmTopology.ts";
 import {
-  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, enforceKvMetricsGateWithReader,
-  evaluateKvMetricsGate, isKvGatedMember, resolveKvGatePollMs, resolveKvGateTimeoutMs,
-  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
+  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, computeKvQueueDepth,
+  enforceKvMetricsGateWithReader, evaluateKvMetricsGate, isKvGatedMember,
+  resolveKvGatePollMs, resolveKvGateTimeoutMs, resolveKvMaxQueueDepth,
+  waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
 } from "./VllmKvMetricsGate.ts";
 
 /**
@@ -715,19 +716,21 @@ export const enforceKvMetricsGate = (target?: PoolMember | string, opts?: KvGate
   enforceKvMetricsGateWithReader(kvGateReader, target, opts);
 
 /** Atomically check the KV gate and claim a local in-flight slot so concurrent bursts cannot overrun the cap. */
-async function reserveKvGatedMember(member: PoolMember, signal?: AbortSignal): Promise<void> {
+export async function reserveKvGatedMember(
+  target: PoolMember | string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const name = typeof target === "string" ? resolveUpstreamAlias(target) : target.name;
   const limit = resolveKvMaxQueueDepth();
   const timeoutMs = resolveKvGateTimeoutMs();
   const pollMs = resolveKvGatePollMs();
   const deadline = Date.now() + Math.max(0, timeoutMs);
   for (;;) {
     const remaining = Math.max(0, deadline - Date.now());
-    await enforceKvMetricsGate(member, { maxQueueDepth: limit, timeoutMs: remaining, pollMs, signal });
-    const cached = gaugeCache.get(member.name);
-    const localDelta = Math.max(0, (inFlight.get(member.name) || 0) - (cached?.inFlightAtScrape ?? 0));
-    const depth = (cached?.running ?? 0) + (cached?.waiting ?? 0) + localDelta;
+    await enforceKvMetricsGate(target, { maxQueueDepth: limit, timeoutMs: remaining, pollMs, signal });
+    const depth = computeKvQueueDepth(gaugeCache.get(name), inFlight.get(name) || 0, 0);
     if (limit <= 0 || depth < limit) {
-      acquirePoolInFlight(member.name);
+      acquirePoolInFlight(name);
       return;
     }
   }

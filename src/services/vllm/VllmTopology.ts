@@ -9,12 +9,23 @@
  * semaphores, cooldowns, or pool members.
  */
 
-export const GOLD_SPARK_DEFAULT_URL = "http://10.0.0.141:8001";
-export const GOLD_SPARK_VISION_DEFAULT_URL = "http://10.0.0.141:8899";
-export const JETSON_DEFAULT_URL = "http://10.0.0.30:8000";
-export const JETSON_2_DEFAULT_URL = "http://10.0.0.30:8001";
-export const DELLBOX1_DEFAULT_URL = "http://10.0.0.37:8888";
-export const DELLBOX2_DEFAULT_URL = "http://10.0.0.131:8888";
+import {
+  DELLBOX1_DEFAULT_URL,
+  DELLBOX2_DEFAULT_URL,
+  GOLD_SPARK_DEFAULT_URL,
+  GOLD_SPARK_VISION_DEFAULT_URL,
+  JETSON_2_DEFAULT_URL,
+  JETSON_DEFAULT_URL,
+} from "./vllmTopologyDefaults.mjs";
+
+export {
+  DELLBOX1_DEFAULT_URL,
+  DELLBOX2_DEFAULT_URL,
+  GOLD_SPARK_DEFAULT_URL,
+  GOLD_SPARK_VISION_DEFAULT_URL,
+  JETSON_2_DEFAULT_URL,
+  JETSON_DEFAULT_URL,
+};
 
 export const UPSTREAM_DEFAULT_URLS: Readonly<Record<string, string>> = {
   "gold-spark": GOLD_SPARK_DEFAULT_URL,

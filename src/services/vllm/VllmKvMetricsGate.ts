@@ -122,6 +122,17 @@ export interface KvGateOptions {
   excludeLocalReservations?: number;
 }
 
+/** Synchronous effective queue-depth calculation shared by gate evaluation and atomic reservation. */
+export function computeKvQueueDepth(
+  sample: { running: number; waiting: number; inFlightAtScrape?: number } | undefined,
+  localInFlightCount: number,
+  excludeLocalReservations = 0,
+): number {
+  const localCurrent = Math.max(0, localInFlightCount - excludeLocalReservations);
+  const localDelta = Math.max(0, localCurrent - (sample?.inFlightAtScrape ?? 0));
+  return (sample?.running ?? 0) + (sample?.waiting ?? 0) + localDelta;
+}
+
 /**
  * Evaluate the cached (1s TTL) `/metrics` queue depth (`running + waiting`)
  * plus any local requests admitted since the last scrape against the KV ceiling.
@@ -134,9 +145,11 @@ export async function evaluateKvMetricsGate(
 ): Promise<KvMetricsGateStatus> {
   const member = resolveGateMember(target, reader.poolMembers);
   const sample = await reader.readGauges(member);
-  const localCurrent = Math.max(0, (reader.localInFlight?.(member.name) ?? 0) - excludeLocalReservations);
-  const localDelta = Math.max(0, localCurrent - (sample.inFlightAtScrape ?? 0));
-  const queueDepth = sample.running + sample.waiting + localDelta;
+  const queueDepth = computeKvQueueDepth(
+    sample,
+    reader.localInFlight?.(member.name) ?? 0,
+    excludeLocalReservations,
+  );
   const limit = resolveKvMaxQueueDepth(maxQueueDepth);
   return {
     allowed: limit <= 0 || queueDepth < limit,
