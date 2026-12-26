@@ -536,6 +536,27 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     ];
     expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
   });
+
+  it("handles non-Latin matchups, bracketed release/quality markers, and preserves valid plural clips", () => {
+    const rejected = [
+      "c++ vs rust",
+      "日本 vs 韓国",
+      "seinfeld clip (hd)",
+      "hello (music video hd)",
+      "hello (visualizer)",
+      "adele hello [video]",
+    ];
+    for (const p of rejected) {
+      expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
+    }
+    const kept = [
+      "vintage hair clips",
+      "90s skate clips",
+      "70s jazz full album",
+      "vs code extensions",
+    ];
+    expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
+  });
 });
 
 describe("extractVideoTopics canonicalization helpers", () => {

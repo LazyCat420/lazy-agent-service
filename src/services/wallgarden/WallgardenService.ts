@@ -443,8 +443,11 @@ const BROAD_DECADE_RE = /^([2-9]0s|00s|10s|(19\d0|20[01]0)s)$/;
 const BROAD_HIST_YEAR_RE = /^(19\d{2}|20[01]\d)$/;
 const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 const TOPIC_MAX_WORDS = 4;
+const WG_BRACKETED_RELEASE_PATTERN =
+  "(?:\\(\\s*(?:official\\s+)?(?:audio|video|music\\s+video|lyrics?\\s+video|visualizer|lyrics?)(?:\\s+(?:hd|4k|hq))?\\s*\\)|\\[\\s*(?:official\\s+)?(?:audio|video|music\\s+video|lyrics?\\s+video|visualizer|lyrics?)(?:\\s+(?:hd|4k|hq))?\\s*\\])";
+export const WG_BRACKETED_RELEASE_RE = new RegExp(WG_BRACKETED_RELEASE_PATTERN, "i");
 const TOPIC_SINGLE_SONG_RE =
-  /\b(?:(?:official(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?|solo\s+track|jazz\s+standard|lyrics?\s+video|anthem)\b|(?:music\s+video|lyrics?)(?:\s+(?:hd|4k|hq|audio|video))?\s*$)|[\(\[]\s*(?:music\s+video|audio|lyrics?)\s*[\)\]]/i;
+  /\b(?:(?:official(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?|solo\s+track|jazz\s+standard|lyrics?\s+video|anthem)\b|(?:music\s+video|lyrics?)(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq|audio|video)(?:\s*[\)\]])?)?\s*$)/i;
 const TOPIC_ACADEMIC_SUFFIX_RE =
   /\b(analysis|studies|methods|techniques|systems|protocols|principles|methodology|instrumentation|management|theory|commentary|interviews|optimization|development|control|science)\s*$/i;
 const TOPIC_ACADEMIC_ALLOWLIST = new Set(
@@ -453,7 +456,7 @@ const TOPIC_ACADEMIC_ALLOWLIST = new Set(
     "data science|operating systems|distributed systems|embedded systems|motion control").split("|"),
 );
 const TOPIC_SINGLE_CLIP_RE =
-  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|clips?(?:\s+(?:hd|4k|hq))?\s*$)|[a-z0-9](?:[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+))[a-z0-9]/i;
+  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mash[-\s]?ups?|part\s+#?\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,4}|short\s+form|streamer\s+clips)\b|(?:clip|(?:best|funny|top|hilarious|twitch|streamer|podcast|stream|show|movie|tv)\s+clips)(?:\s*(?:[\(\[]\s*)?(?:hd|4k|hq)(?:\s*[\)\]])?)?\s*$)|(?:\S+\s+vs(?:\.(?=\s+\S)|\s+\S)|[^\s\-\/]+[\s\-\/]+vs(?:\.[\s\-\/]*|[\s\-\/]+)[^\s\-\/]+)/i;
 
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");
@@ -466,7 +469,7 @@ const isAllowlistedAcademicTopic = (norm: string): boolean =>
 export function isRejectedTopicShape(phrase: string): boolean {
   const norm = normalizeTopicPhrase(phrase);
   if (!norm || norm.split(/\s+/).filter(Boolean).length > TOPIC_MAX_WORDS) return true;
-  if (TOPIC_SINGLE_SONG_RE.test(norm) || TOPIC_SINGLE_CLIP_RE.test(norm)) return true;
+  if (TOPIC_SINGLE_SONG_RE.test(norm) || WG_BRACKETED_RELEASE_RE.test(norm) || TOPIC_SINGLE_CLIP_RE.test(norm)) return true;
   return TOPIC_ACADEMIC_SUFFIX_RE.test(norm) && !isAllowlistedAcademicTopic(norm);
 }
 
@@ -1990,27 +1993,22 @@ export interface ChannelClassifyResponse {
 
 /** Static label lookup: an unknown string maps to undefined (→ UNSURE). */
 const CHANNEL_LABEL_BY_NAME: Record<string, ChannelLabel> = {
-  MUSIC_ARTIST: "MUSIC_ARTIST",
-  MUSIC_MEDIA: "MUSIC_MEDIA",
-  GOSSIP_COMMENTARY: "GOSSIP_COMMENTARY",
-  OTHER: "OTHER",
+  MUSIC_ARTIST: "MUSIC_ARTIST", MUSIC_MEDIA: "MUSIC_MEDIA", GOSSIP_COMMENTARY: "GOSSIP_COMMENTARY", OTHER: "OTHER",
 };
 
 /** A release-form marker at the title's end ("Song (Official Video)",
  * "Song - Official Video", "Song lyric video") outranks whatever the model
  * labelled it: it IS the music. Anchoring avoids treating a people-story
  * title that merely mentions an official video as a music release. */
-export const WG_MUSIC_TITLE_HINT_RE =
-  /(?:\((?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\)|\[(?:official\s+)?(?:audio|video|music\s+video|lyric\s+video|visualizer)\]|\s[-–—]\s*official\s+(?:audio|music\s+video|video|lyric\s+video)|(?:lyric\s+video|full\s+album))\s*$/i;
+export const WG_MUSIC_TITLE_HINT_RE = new RegExp(
+  `(?:${WG_BRACKETED_RELEASE_PATTERN}|\\s[-–—]\\s*official\\s+(?:audio|music\\s+video|video|lyrics?\\s+video)|(?:lyrics?\\s+video|full\\s+album))\\s*$`,
+  "i",
+);
 
 /** Lowercase, strip punctuation, collapse whitespace — so "Arrested, in Dubai!"
  * and "arrested in dubai" compare as the same words. */
-export function normalizeChannelText(text: unknown): string {
-  return String(text ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
+export const normalizeChannelText = (text: unknown): string =>
+  String(text ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
 interface ChannelRowFields {
   label: string;
