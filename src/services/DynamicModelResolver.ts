@@ -68,6 +68,8 @@ export class DynamicModelResolver {
   private static cachedStatuses: HostModelStatus[] = [];
   private static lastOnlineByInstance = new Map<string, { status: HostModelStatus; ts: number }>();
   private static lastProbeTime = 0;
+  private static probeSeq = 0;
+  private static lastPublishedSeq = 0;
   private static readonly PROBE_CACHE_TTL_MS = 5000; // 5 seconds cache
   private static readonly TRANSIENT_OFFLINE_GRACE_MS = 30000; // preserve recently-online host on transient busy timeout
   private static mockStatuses: HostModelStatus[] | null = null;
@@ -98,6 +100,7 @@ export class DynamicModelResolver {
       return this.cachedStatuses;
     }
 
+    const seq = ++this.probeSeq;
     const instances = getInstancesByType("vllm");
     const results = await Promise.allSettled(
       instances.map(async (inst) => {
@@ -157,6 +160,10 @@ export class DynamicModelResolver {
     );
 
     const settledAt = Date.now();
+    if (seq < this.lastPublishedSeq) {
+      return this.cachedStatuses;
+    }
+    this.lastPublishedSeq = seq;
     this.cachedStatuses = results.map((r, i) => {
       const entry =
         r.status === "fulfilled"
