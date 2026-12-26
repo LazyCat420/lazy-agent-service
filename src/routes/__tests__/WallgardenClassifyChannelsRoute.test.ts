@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type * as WallgardenServiceModule from "../../services/wallgarden/WallgardenService.ts";
 import router from "../WallgardenRoutes.ts";
+import { invokeWallgardenPost } from "./wallgardenRouteHarness.ts";
 import { classifyChannels } from "../../services/wallgarden/WallgardenService.ts";
 import { JetsonGateRejectedError, WALLGARDEN_PRIORITY } from "../../services/wallgarden/JetsonGate.ts";
 
@@ -14,53 +15,7 @@ vi.mock("../../services/wallgarden/WallgardenService.ts", async (importOriginal)
   return { ...actual, classifyChannels: vi.fn() };
 });
 
-interface RouteLayer {
-  route?: {
-    path?: string;
-    methods: Record<string, boolean>;
-    stack: Array<{ handle: (req: unknown, res: unknown, next: unknown) => Promise<unknown> }>;
-  };
-}
-
-interface FakeRes {
-  statusCode: number;
-  body: unknown;
-  status(code: number): FakeRes;
-  json(payload: unknown): void;
-}
-
-const handlerFor = (target: unknown, method: string, path: string) => {
-  const layers = (target as unknown as { stack: RouteLayer[] }).stack;
-  const layer = layers.find(entry => entry.route?.path === path && entry.route.methods[method]);
-  if (!layer?.route) throw new Error(`${method} ${path} is not registered`);
-  return layer.route.stack.at(-1)!.handle;
-};
-
-function fakeRes(): FakeRes {
-  const res: FakeRes = {
-    statusCode: 200,
-    body: undefined,
-    status(code: number) {
-      res.statusCode = code;
-      return res;
-    },
-    json(payload: unknown) {
-      res.body = payload;
-    },
-  };
-  return res;
-}
-
-const invoke = async (body: unknown) => {
-  const res = fakeRes();
-  const errors: unknown[] = [];
-  await handlerFor(router, "post", "/classify-channels")(
-    { body, params: {}, query: {} },
-    res,
-    (e: unknown) => errors.push(e),
-  );
-  return { res, errors };
-};
+const invoke = (body: unknown) => invokeWallgardenPost(router, "/classify-channels", body);
 
 const channel = (overrides: Record<string, unknown> = {}) => ({
   name: "Chan", titles: ["Artist arrested in Dubai"], ...overrides,

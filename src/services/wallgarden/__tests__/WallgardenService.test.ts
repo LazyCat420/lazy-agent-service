@@ -386,6 +386,8 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "radiohead official video",
       "nirvana official music video",
       "song lyric video",
+      "prince lyrics video",
+      "adele hello lyrics",
       "guitar solo track",
       "miles davis jazz standard",
       "prince music video",
@@ -431,6 +433,9 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "celebrity interviews",
       "mycelium substrate optimization",
       "product development",
+      "quality control",
+      "thermal processing science",
+      "validation systems",
     ];
     for (const p of rejected) {
       expect(isRejectedTopicShape(p), `expected "${p}" to be rejected`).toBe(true);
@@ -446,8 +451,16 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "color theory",
       "state management",
       "film analysis",
+      "ceramic glaze science",
+      "computer science",
+      "data science",
+      "operating systems",
+      "distributed systems",
+      "embedded systems",
+      "motion control",
       "indie game development",
       "jazz music theory",
+      "diy motion control",
     ];
     expect(filterSpecificTopics(allowlisted)).toEqual(allowlisted);
   });
@@ -457,10 +470,15 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
       "office bloopers",
       "beatles alternate takes",
       "quake source code comments",
+      "beatles queen mashup",
+      "adele metallica mashup",
       "rust vs go",
       "rust vs. go",
       "build part 2",
       "podcast episode 14",
+      "seinfeld episode #12",
+      "seinfeld ep 12",
+      "seinfeld s02e05",
       "short form comedy",
       "twitch streamer clips",
     ];

@@ -444,15 +444,16 @@ const BROAD_HIST_YEAR_RE = /^(19\d{2}|20[01]\d)$/;
 const BROAD_CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 const TOPIC_MAX_WORDS = 4;
 const TOPIC_SINGLE_SONG_RE =
-  /\b(official(\s+(audio|video|music\s+video|lyric\s+video))?|solo\s+track|jazz\s+standard|music\s+video|lyric\s+video|anthem)\b/i;
+  /\b(?:(?:official(?:\s+(?:audio|video|music\s+video|lyrics?\s+video))?|solo\s+track|jazz\s+standard|music\s+video|lyrics?\s+video|anthem)\b|lyrics\s*$)/i;
 const TOPIC_ACADEMIC_SUFFIX_RE =
-  /\b(analysis|studies|methods|techniques|protocols|principles|methodology|instrumentation|management|theory|commentary|interviews|optimization|development)\s*$/i;
-const TOPIC_ACADEMIC_ALLOWLIST = new Set([
-  "finite element analysis", "technical analysis", "game development", "web development",
-  "software development", "music theory", "color theory", "state management", "film analysis",
-]);
+  /\b(analysis|studies|methods|techniques|systems|protocols|principles|methodology|instrumentation|management|theory|commentary|interviews|optimization|development|control|science)\s*$/i;
+const TOPIC_ACADEMIC_ALLOWLIST = new Set(
+  ("finite element analysis|technical analysis|game development|web development|software development|" +
+    "music theory|color theory|state management|film analysis|ceramic glaze science|computer science|" +
+    "data science|operating systems|distributed systems|embedded systems|motion control").split("|"),
+);
 const TOPIC_SINGLE_CLIP_RE =
-  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|part\s+\d+|episode\s+\d+|short\s+form|streamer\s+clips)\b|vs(?:\.(?=\s|$)|\b))/i;
+  /\b(?:(?:bloopers|alternate\s+takes|source\s+code\s+comments|mashups?|part\s+\d+|episode\s+#?\d+|ep\.?\s*#?\d+|s\d{1,2}e\d{1,2}|short\s+form|streamer\s+clips)\b|vs(?:\.(?=\s|$)|\b))/i;
 
 const normalizeTopicPhrase = (phrase: string): string =>
   String(phrase || "").trim().toLowerCase().replace(/(\d{2})['\u2019]s\b/g, "$1s");

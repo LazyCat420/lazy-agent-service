@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import router from "../WallgardenRoutes.ts";
+import { invokeWallgardenPost } from "./wallgardenRouteHarness.ts";
 import type * as WallgardenService from "../../services/wallgarden/WallgardenService.ts";
 
 const mockExtractVideoTopics = vi.fn();
@@ -20,53 +21,8 @@ vi.mock("../../services/wallgarden/WallgardenService.ts", async (importOriginal)
   };
 });
 
-interface RouteLayer {
-  route?: {
-    path?: string;
-    methods: Record<string, boolean>;
-    stack: Array<{ handle: (req: unknown, res: unknown, next: unknown) => Promise<unknown> }>;
-  };
-}
-
-interface FakeRes {
-  statusCode: number;
-  body: Record<string, unknown> | undefined;
-  status(code: number): FakeRes;
-  json(payload: Record<string, unknown>): void;
-}
-
-const handlerFor = (target: unknown, method: string, path: string) => {
-  const routerWithStack = target as unknown as { stack: RouteLayer[] };
-  const layer = routerWithStack.stack.find(
-    entry => entry.route?.path === path && entry.route.methods[method],
-  );
-  if (!layer?.route) throw new Error(`${method} ${path} is not registered`);
-  return layer.route.stack.at(-1)!.handle;
-};
-
-function fakeRes(): FakeRes {
-  const res: FakeRes = {
-    statusCode: 200,
-    body: undefined,
-    status(code: number) {
-      res.statusCode = code;
-      return res;
-    },
-    json(payload: Record<string, unknown>) {
-      res.body = payload;
-    },
-  };
-  return res;
-}
-
-async function invokePost(path: string, body: Record<string, unknown>) {
-  const res = fakeRes();
-  const errors: unknown[] = [];
-  await handlerFor(router, "post", path)({ body, params: {}, query: {} }, res, (e: unknown) =>
-    errors.push(e),
-  );
-  return { res, errors };
-}
+const invokePost = (path: string, body: Record<string, unknown>) =>
+  invokeWallgardenPost(router, path, body);
 
 beforeEach(() => {
   mockExtractVideoTopics.mockResolvedValue([
@@ -135,7 +91,7 @@ describe("POST /wallgarden/similar likedClusters & promptVariant forwarding", ()
       likedClusters,
       promptVariant: "stats",
     });
-    expect(res.body?.promptVariant).toBe("stats");
+    expect((res.body as Record<string, unknown>)?.promptVariant).toBe("stats");
   });
 
   it("echoes null promptVariant when not provided", async () => {
@@ -145,6 +101,6 @@ describe("POST /wallgarden/similar likedClusters & promptVariant forwarding", ()
     });
 
     expect(res.statusCode).toBe(200);
-    expect(res.body?.promptVariant).toBeNull();
+    expect((res.body as Record<string, unknown>)?.promptVariant).toBeNull();
   });
 });
