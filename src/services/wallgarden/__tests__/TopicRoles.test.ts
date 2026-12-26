@@ -224,6 +224,22 @@ describe("rateTopics with and without taste", () => {
     expect(rated).toHaveLength(1);
     expect(rated[0]).toMatchObject({ topic: "no-till cannabis growing", tier: "A", weight: 8 });
   });
+
+  it("strips blank entries before slicing so usable taste evidence outside 15 blanks still reaches FIT", async () => {
+    const { rateTopics } = await loadService();
+    replyFor = () => '{"ratings":[{"t":"raku kiln reduction","tier":"A","fit":"HIGH"}]}';
+    const blanks = Array.from({ length: 15 }, () => "   ");
+    const { rated } = await rateTopics(
+      ["raku kiln reduction"],
+      undefined,
+      undefined,
+      { taste: { likedTitles: ["Building a raku kiln", ...blanks], interests: [...blanks, "ceramics"] } },
+    );
+    expect(systemOf(chatBodies[0])).toContain("FIT");
+    expect(userOf(chatBodies[0])).toContain("Building a raku kiln");
+    expect(userOf(chatBodies[0])).toContain("ceramics");
+    expect(rated[0]).toMatchObject({ topic: "raku kiln reduction", tier: "A", weight: 8, fit: "HIGH" });
+  });
 });
 
 describe("/similar body", () => {

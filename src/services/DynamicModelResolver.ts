@@ -3,6 +3,12 @@ import { getInstancesByType } from "../providers/instance-registry.ts";
 import { getProvider } from "../providers/index.ts";
 import { VISION_PATTERNS } from "./local-provider/constants.ts";
 import { poolProbeTimeoutMs } from "./vllm/VllmPool.ts";
+import {
+  TRANSIENT_OFFLINE_GRACE_MS,
+  applyTransientProbeGrace,
+  isTransientProbeError,
+  type GraceStoreEntry,
+} from "./vllm/ProbeResilience.ts";
 
 /**
  * Side-task capabilities resolved by {@link DynamicModelResolver.resolveAuxModel},
@@ -67,23 +73,13 @@ export function normalizeLocalModelId(
 
 export class DynamicModelResolver {
   private static cachedStatuses: HostModelStatus[] = [];
-  private static lastOnlineByInstance = new Map<string, { status: HostModelStatus; ts: number }>();
+  private static lastOnlineByInstance = new Map<string, GraceStoreEntry<HostModelStatus>>();
   private static lastProbeTime = 0;
   private static probeSeq = 0;
   private static lastPublishedSeq = 0;
   private static readonly PROBE_CACHE_TTL_MS = 5000; // 5 seconds cache
-  private static readonly TRANSIENT_OFFLINE_GRACE_MS = 65000; // covers VllmShimService UPSTREAM_UNAVAILABLE_COOLDOWN_MS (60s) & VllmPool MEMBER_DOWN_COOLDOWN_MS (30s)
+  private static readonly TRANSIENT_OFFLINE_GRACE_MS = TRANSIENT_OFFLINE_GRACE_MS;
   private static mockStatuses: HostModelStatus[] | null = null;
-
-  private static isTransientProbeError(err: unknown): boolean {
-    if (err instanceof Error) {
-      if (err.message === "Probe timeout" || err.name === "AbortError" || err.name === "TimeoutError") {
-        return true;
-      }
-    }
-    const msg = err instanceof Error ? err.message : String(err ?? "");
-    return /API error:\s*(502|503|504)\b/i.test(msg);
-  }
 
   /**
    * For testing: stub host model statuses
@@ -163,7 +159,7 @@ export class DynamicModelResolver {
               models: [],
               online: false,
             },
-            transientFailure: this.isTransientProbeError(err),
+            transientFailure: isTransientProbeError(err),
           };
         }
       }),
@@ -189,18 +185,13 @@ export class DynamicModelResolver {
               transientFailure: false,
             };
       const probed = entry.status;
-      if (probed.online && probed.models.length > 0) {
-        this.lastOnlineByInstance.set(probed.instanceId, { status: probed, ts: settledAt });
-        return probed;
-      }
-      if (!force && entry.transientFailure) {
-        const recent = this.lastOnlineByInstance.get(probed.instanceId);
-        if (recent && settledAt - recent.ts < this.TRANSIENT_OFFLINE_GRACE_MS) {
-          return recent.status;
-        }
-      }
-      this.lastOnlineByInstance.delete(probed.instanceId);
-      return probed;
+      return applyTransientProbeGrace(this.lastOnlineByInstance, probed.instanceId, probed, {
+        isOnline: probed.online && probed.models.length > 0,
+        transientFailure: entry.transientFailure,
+        force,
+        now: settledAt,
+        graceMs: this.TRANSIENT_OFFLINE_GRACE_MS,
+      }).value;
     });
     this.lastProbeTime = settledAt;
     return this.cachedStatuses;

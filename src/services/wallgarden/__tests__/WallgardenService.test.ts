@@ -576,11 +576,18 @@ describe("isTooBroadTopic / filterSpecificTopics", () => {
     expect(filterSpecificTopics([...rejected, ...kept])).toEqual(kept);
   });
 
-  it("rejects raw @handle channel handles", () => {
-    for (const handle of ["@bigabonus", "@aswathdamodaranonvaluation", "@big_a_bonus", "check @channel"]) {
+  it("rejects raw @handle channel handles including non-Latin scripts", () => {
+    for (const handle of [
+      "@bigabonus",
+      "@aswathdamodaranonvaluation",
+      "@big_a_bonus",
+      "check @channel",
+      "@陶芸教室",
+      "@한글핸들",
+    ]) {
       expect(isRejectedTopicShape(handle), `expected "${handle}" to be rejected`).toBe(true);
     }
-    expect(filterSpecificTopics(["@bigabonus", "@big_a_bonus", "raku kiln reduction"])).toEqual([
+    expect(filterSpecificTopics(["@bigabonus", "@big_a_bonus", "@陶芸教室", "raku kiln reduction"])).toEqual([
       "raku kiln reduction",
     ]);
   });
