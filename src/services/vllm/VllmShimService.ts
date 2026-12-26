@@ -6,20 +6,10 @@ import { TradingToolStream, bindToolResponse } from "../TradingToolStream.ts";
 import { filterTradingPayload, recordPayload, recordProviderSnapshot } from "../learning/TradingLearningBoundary.ts";
 import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
-  POOL_MEMBERS,
-  acquirePoolInFlight,
-  extractPreferredMember,
-  markPoolMemberDown,
-  poolMemberCooldownMs,
-  poolMemberDown,
-  poolProbeTimeoutMs,
-  poolStats,
-  readGauges,
-  recordPoolServed,
-  releasePoolInFlight,
-  selectPoolMember,
-  type PoolMember,
-  type PoolSelection,
+  POOL_MEMBERS, acquirePoolInFlight, cachePoolMemberModels, extractPreferredMember,
+  markPoolMemberDown, poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs,
+  poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
+  releasePoolInFlight, selectPoolMember, type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
 import { type Request, type Response } from "express";
 import logger from "../../logger.js";
@@ -1506,7 +1496,8 @@ export class VllmShimService {
       });
       if (!response.ok) {
         logger.warn(`[VllmShim] Pool /v1/models probe failed for ${member.name}: HTTP ${response.status}`);
-        return null;
+        const cached = [502, 503, 504].includes(response.status) ? recentPoolMemberModels(member.name) : null;
+        return cached ? { member, items: cached } : null;
       }
       const parsed: unknown = await response.json();
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -1522,11 +1513,13 @@ export class VllmShimService {
       );
       const activeId = this.firstGenerationModelId(items);
       if (activeId) this.setActiveModel(member.name, activeId);
+      cachePoolMemberModels(member.name, items);
       return { member, items };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       logger.warn(`[VllmShim] Pool /v1/models probe error for ${member.name}: ${msg}`);
-      return null;
+      const cached = recentPoolMemberModels(member.name);
+      return cached ? { member, items: cached } : null;
     }
   }
 

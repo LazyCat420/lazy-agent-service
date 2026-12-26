@@ -2,6 +2,7 @@ import logger from "../utils/logger.ts";
 import { getInstancesByType } from "../providers/instance-registry.ts";
 import { getProvider } from "../providers/index.ts";
 import { VISION_PATTERNS } from "./local-provider/constants.ts";
+import { poolProbeTimeoutMs } from "./vllm/VllmPool.ts";
 
 /**
  * Side-task capabilities resolved by {@link DynamicModelResolver.resolveAuxModel},
@@ -133,7 +134,7 @@ export class DynamicModelResolver {
           const res = await Promise.race([
             provider.listModels(),
             new Promise<any>((_, reject) =>
-              setTimeout(() => reject(timeoutErr), 8500),
+              setTimeout(() => reject(timeoutErr), Math.max(8500, poolProbeTimeoutMs() + 4500)),
             ),
           ]);
 

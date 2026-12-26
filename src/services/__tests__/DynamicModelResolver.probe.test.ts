@@ -12,7 +12,7 @@ vi.mock("../../providers/index.ts", () => ({
 }));
 
 import { DynamicModelResolver } from "../DynamicModelResolver.ts";
-import { poolProbeTimeoutMs } from "../vllm/VllmPool.ts";
+import { cachePoolMemberModels, poolProbeTimeoutMs, recentPoolMemberModels, resetPoolState } from "../vllm/VllmPool.ts";
 
 describe("DynamicModelResolver.queryLiveHosts transient probe grace", () => {
   const listModelsMock = vi.fn();
@@ -63,15 +63,32 @@ describe("DynamicModelResolver.queryLiveHosts transient probe grace", () => {
     expect(expired[0].models).toEqual([]);
   });
 
-  it("allows slow 6.5s cold-cache discovery+enrichment without hitting the resolver deadline", async () => {
-    listModelsMock.mockImplementationOnce(
-      () => new Promise((resolve) => setTimeout(() => resolve({ models: [{ key: "DeepSeek-V4.1-Flash-1214" }] }), 6500)),
-    );
-    const pending = DynamicModelResolver.queryLiveHosts(true);
-    await vi.advanceTimersByTimeAsync(6500);
-    const res = await pending;
-    expect(res[0].online).toBe(true);
-    expect(res[0].models).toEqual(["DeepSeek-V4.1-Flash-1214"]);
+  it("allows slow cold-cache discovery+enrichment scaled to configured VLLM_SHIM_POOL_PROBE_TIMEOUT_MS", async () => {
+    const prev = process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS;
+    process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS = "6000";
+    try {
+      listModelsMock.mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({ models: [{ key: "DeepSeek-V4.1-Flash-1214" }] }), 9000)),
+      );
+      const pending = DynamicModelResolver.queryLiveHosts(true);
+      await vi.advanceTimersByTimeAsync(9000);
+      const res = await pending;
+      expect(res[0].online).toBe(true);
+      expect(res[0].models).toEqual(["DeepSeek-V4.1-Flash-1214"]);
+    } finally {
+      if (prev === undefined) delete process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS;
+      else process.env.VLLM_SHIM_POOL_PROBE_TIMEOUT_MS = prev;
+    }
+  });
+
+  it("preserves per-member cached pool models across transient 503 blips until grace expires", () => {
+    resetPoolState();
+    cachePoolMemberModels("dell2", [{ id: "DeepSeek-V4.1-Flash-1214" }]);
+    expect(recentPoolMemberModels("dell2")).toEqual([{ id: "DeepSeek-V4.1-Flash-1214" }]);
+    vi.advanceTimersByTime(64000);
+    expect(recentPoolMemberModels("dell2")).toEqual([{ id: "DeepSeek-V4.1-Flash-1214" }]);
+    vi.advanceTimersByTime(2000);
+    expect(recentPoolMemberModels("dell2")).toBeNull();
   });
 
   it("shares 4000ms default pool probe timeout and respects env override", () => {
