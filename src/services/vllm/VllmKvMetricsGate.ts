@@ -208,3 +208,42 @@ export async function enforceKvMetricsGateWithReader(
   }
   return status;
 }
+
+/** Admit a shim upstream request through the KV metrics gate, returning an optional release callback. */
+export async function admitShimKvGateWithReader(
+  reader: KvMetricsGaugeReader,
+  reserve: (target: string) => Promise<void>,
+  release: (target: string) => void,
+  upstreamName: string,
+  holdsPoolReservation: boolean,
+): Promise<{ allowed: boolean; release: () => void; status?: KvMetricsGateStatus }> {
+  const noop = () => {};
+  if (!isKvGatedMember({ name: upstreamName }) || resolveKvMaxQueueDepth() <= 0) {
+    return { allowed: true, release: noop };
+  }
+  if (holdsPoolReservation) {
+    const status = await waitKvMetricsGate(reader, upstreamName, {
+      maxQueueDepth: resolveKvMaxQueueDepth(),
+      timeoutMs: resolveKvGateTimeoutMs(),
+      pollMs: resolveKvGatePollMs(),
+      excludeLocalReservations: 1,
+    });
+    return status.allowed ? { allowed: true, release: noop } : { allowed: false, release: noop, status };
+  }
+  try {
+    await reserve(upstreamName);
+  } catch (err) {
+    if (err instanceof KvGateTimeoutError) return { allowed: false, release: noop, status: err.status };
+    throw err;
+  }
+  let done = false;
+  return {
+    allowed: true,
+    release: () => {
+      if (!done) {
+        done = true;
+        release(upstreamName);
+      }
+    },
+  };
+}

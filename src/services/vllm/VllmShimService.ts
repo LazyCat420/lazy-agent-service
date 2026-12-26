@@ -6,25 +6,19 @@ import { TradingToolStream, bindToolResponse } from "../TradingToolStream.ts";
 import { filterTradingPayload, recordPayload, recordProviderSnapshot } from "../learning/TradingLearningBoundary.ts";
 import { modelFamilyOf } from "../../platform/models/ModelProfiles.ts";
 import {
-  KvGateTimeoutError, POOL_MEMBERS, cachePoolMemberModels, acquirePoolInFlight,
-  extractPreferredMember, markPoolMemberDown, poolMemberCooldownMs, poolMemberDown,
-  poolProbeTimeoutMs, poolStats, readGauges, recentPoolMemberModels, recordPoolServed,
-  releasePoolInFlight, reserveKvGatedMember, selectPoolMember, waitForKvMetricsGate,
-  type PoolMember, type PoolSelection,
+  KvGateTimeoutError, POOL_MEMBERS, acquirePoolInFlight, admitShimKvGate,
+  cachePoolMemberModels, extractPreferredMember, markPoolMemberDown,
+  poolMemberCooldownMs, poolMemberDown, poolProbeTimeoutMs, poolStats,
+  readGauges, recentPoolMemberModels, recordPoolServed, releasePoolInFlight,
+  selectPoolMember, type PoolMember, type PoolSelection,
 } from "./VllmPool.js";
 import {
   CANONICAL_UPSTREAM_ALIASES,
   UPSTREAM_DEFAULT_URLS,
   canonicalNameForUpstream,
-  isKvGatedMember,
   resolveUpstreamAlias,
   resolveUpstreamUrl,
 } from "./VllmTopology.ts";
-import {
-  resolveKvGatePollMs,
-  resolveKvGateTimeoutMs,
-  resolveKvMaxQueueDepth,
-} from "./VllmKvMetricsGate.ts";
 import { QueueTimeoutError, UpstreamSemaphore } from "./UpstreamSemaphore.ts";
 
 export { QueueTimeoutError, UpstreamSemaphore };
@@ -995,19 +989,11 @@ export class VllmShimService {
     return { handled: false, body: nextBody, toolContextToken };
   }
 
-  private static sendKvGateShed(
-    res: Response,
-    upstreamName: string,
-    queueDepth: number,
-    maxQueueDepth: number,
-  ): void {
+  private static sendKvGateShed(res: Response, upstreamName: string, queueDepth: number, maxQueueDepth: number): void {
     this.queueStats.shed += 1;
-    res
-      .status(503)
-      .setHeader("Retry-After", "5")
-      .json({
-        error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${queueDepth}, limit=${maxQueueDepth}). Retry.`,
-      });
+    res.status(503).setHeader("Retry-After", "5").json({
+      error: `vllm-shim: KV gate saturated on ${upstreamName} (queueDepth=${queueDepth}, limit=${maxQueueDepth}). Retry.`,
+    });
   }
 
   private static async acquireUpstreamGate(
@@ -1018,40 +1004,14 @@ export class VllmShimService {
     holdsPoolReservation = false,
   ): Promise<{ shed: boolean; release: (() => void) | null }> {
     if (!isGated) return { shed: false, release: null };
-    let kvReserved = false;
-    if (isKvGatedMember({ name: upstreamName }) && resolveKvMaxQueueDepth() > 0) {
-      if (holdsPoolReservation) {
-        const kvGate = await waitForKvMetricsGate(upstreamName, {
-          maxQueueDepth: resolveKvMaxQueueDepth(),
-          timeoutMs: resolveKvGateTimeoutMs(),
-          pollMs: resolveKvGatePollMs(),
-          excludeLocalReservations: 1,
-        });
-        if (!kvGate.allowed) {
-          this.sendKvGateShed(res, upstreamName, kvGate.queueDepth, kvGate.maxQueueDepth);
-          return { shed: true, release: null };
-        }
-      } else {
-        try {
-          await reserveKvGatedMember(upstreamName);
-          kvReserved = true;
-        } catch (err) {
-          if (err instanceof KvGateTimeoutError) {
-            this.sendKvGateShed(res, upstreamName, err.status.queueDepth, err.status.maxQueueDepth);
-            return { shed: true, release: null };
-          }
-          throw err;
-        }
-      }
+    const kv = await admitShimKvGate(upstreamName, holdsPoolReservation);
+    if (!kv.allowed && kv.status) {
+      this.sendKvGateShed(res, upstreamName, kv.status.queueDepth, kv.status.maxQueueDepth);
+      return { shed: true, release: null };
     }
-    const releaseKv = () => {
-      if (kvReserved) {
-        kvReserved = false;
-        releasePoolInFlight(upstreamName);
-      }
-    };
+    const releaseKv = kv.release;
     const sem = this.semaphoreFor(upstreamName);
-    if (!sem) return { shed: false, release: kvReserved ? releaseKv : null };
+    if (!sem) return { shed: false, release: releaseKv };
 
     const waitStart = Date.now();
     try {
@@ -1062,29 +1022,14 @@ export class VllmShimService {
       this.queueStats.worstWaitMs = Math.max(this.queueStats.worstWaitMs, waited);
       this.queueStats.worstDepth = Math.max(this.queueStats.worstDepth, sem.queued);
       this.reportQueue();
-      return {
-        shed: false,
-        release: () => {
-          releaseSem();
-          releaseKv();
-        },
-      };
+      return { shed: false, release: () => { releaseSem(); releaseKv(); } };
     } catch (e: any) {
       releaseKv();
       this.queueStats.shed += 1;
-      logger.warn(
-        `[VllmShim] SHED ${originalPath} on ${upstreamName}: ${e.message}. ` +
-          `The cap is holding but the queue is longer than it can drain — ` +
-          `either the box is degraded or the caller's own limiter is too loose.`,
-      );
-      res
-        .status(503)
-        .setHeader("Retry-After", "5")
-        .json({
-          error:
-            `vllm-shim: no capacity on ${upstreamName} after ${QUEUE_TIMEOUT_MS}ms ` +
-            `(limit ${sem.limit}). Retry.`,
-        });
+      logger.warn(`[VllmShim] SHED ${originalPath} on ${upstreamName}: ${e.message}.`);
+      res.status(503).setHeader("Retry-After", "5").json({
+        error: `vllm-shim: no capacity on ${upstreamName} after ${QUEUE_TIMEOUT_MS}ms (limit ${sem.limit}). Retry.`,
+      });
       return { shed: true, release: null };
     }
   }
@@ -1649,13 +1594,7 @@ export class VllmShimService {
     try {
       for (let i = 0; i < attempts.length; i++) {
         const member = attempts[i];
-        const gate = await this.acquireUpstreamGate(
-          isGated,
-          member.name,
-          originalPath,
-          res,
-          heldMember === member.name,
-        );
+        const gate = await this.acquireUpstreamGate(isGated, member.name, originalPath, res, heldMember === member.name);
         if (gate.shed) return;
         const upstreamAbortController = new AbortController();
         const targetUrl = `${member.url}${originalPath}`;

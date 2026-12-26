@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import logger from "../../logger.js";
 import { resolveUpstreamAlias, resolveUpstreamMember } from "./VllmTopology.ts";
 import {
-  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, computeKvQueueDepth,
-  enforceKvMetricsGateWithReader, evaluateKvMetricsGate, isKvGatedMember,
-  resolveKvGatePollMs, resolveKvGateTimeoutMs, resolveKvMaxQueueDepth,
-  waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
+  DEFAULT_KV_MAX_QUEUE_DEPTH, KvGateTimeoutError, admitShimKvGateWithReader,
+  computeKvQueueDepth, enforceKvMetricsGateWithReader, evaluateKvMetricsGate,
+  isKvGatedMember, resolveKvGatePollMs, resolveKvGateTimeoutMs,
+  resolveKvMaxQueueDepth, waitKvMetricsGate, type KvGateOptions, type KvMetricsGateStatus,
 } from "./VllmKvMetricsGate.ts";
 
 /**
@@ -742,3 +742,7 @@ export async function reserveKvGatedMember(
     }
   }
 }
+
+/** Admit a shim upstream request through the KV metrics gate, returning an optional release callback. */
+export const admitShimKvGate = (upstreamName: string, holdsPoolReservation: boolean) =>
+  admitShimKvGateWithReader(kvGateReader, reserveKvGatedMember, releasePoolInFlight, upstreamName, holdsPoolReservation);
